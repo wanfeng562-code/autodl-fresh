@@ -151,6 +151,20 @@ class NativeBrowser:
             time.sleep(0.15)
         raise RuntimeError("普通浏览器未能建立本机连接。请关闭 Fresh 专用浏览器窗口后重试，或在设置中切换兼容模式。")
 
+    def finish_owned_process(self):
+        """Allow profile writes to finish before stopping our own lingering browser."""
+        process = self.process
+        if process is None:
+            return
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            # Edge can keep its background process after Browser.close has
+            # closed all windows and the CDP endpoint. Popen owns the original
+            # process handle on Windows, even if the OS later recycles its PID.
+            process.kill()
+            process.wait(timeout=5)
+
 
 def import_saved_state(page, context, store: Store):
     """Restore missing app-owned session state, never overwrite a newer browser login."""

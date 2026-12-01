@@ -87,3 +87,13 @@ def test_other_origin_preview_does_not_invalidate_the_active_quote():
     console._machine_request(foreign)
     console._observe_quote(Response(foreign))
     assert console.price_key == ('current',1,0,'payg')
+
+
+def test_foreign_machine_list_cannot_replace_the_filtered_inventory():
+    console = adapter()
+    current, foreign = Request('active'), Request('foreign', origin='https://example.invalid')
+    for request in (current, foreign):
+        request.url = request.url.replace(CloneConsole.PRICE_PATH, CloneConsole.MACHINE_PATH)
+    console._machine_request(current)
+    console._machine_request(foreign)
+    assert console.machine_latest is current and console.machine_pending == {current}

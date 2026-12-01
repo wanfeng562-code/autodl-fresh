@@ -66,3 +66,25 @@ def test_manual_local_quotes_override_bundle_and_never_expire_automatically(tmp_
     cached = QuoteCache(Store(tmp_path)).get(item)
     assert cached['gpu_prices']['RTX 4090']['min'] == '1.23'
     assert cached['quote_origin'] == 'local' and cached['checked_at'].startswith('2000-')
+
+
+def test_invalid_local_fields_keep_the_bundled_price_and_allow_manual_recheck(tmp_path):
+    store = Store(tmp_path)
+    item = source(region='西北B区 / A01机')
+    name = 'vGPU-48GB-350W'
+    store.write('gpu-quotes.json', {'regions': {'西北B区': {
+        'gpu_names': [name], 'gpu_prices': {name: {'min': 'NaN', 'max': '3'}},
+        'checked_at': None, 'price_checked_at': [], 'price_errors': 3}}})
+    cache = QuoteCache(store)
+    result = cache.get(item)
+    assert result['gpu_prices'][name] == bundled_quotes()['西北B区']['gpu_prices'][name]
+    assert isinstance(result['checked_at'], str) and isinstance(result.get('price_errors', {}), dict)
+    assert cache.update(catalog(item), complete=True)['checked_at']
+
+
+def test_partial_recheck_keeps_old_price_error_until_that_model_is_quoted_again(tmp_path):
+    cache = QuoteCache(Store(tmp_path))
+    data = catalog(source())
+    cache.update({**data, 'price_errors': {'RTX 3090': '无可用报价'}}, complete=True)
+    assert cache.update(data)['price_errors'] == {'RTX 3090': '无可用报价'}
+    assert cache.update({**data, 'gpu_prices': {'RTX 3090': {'min': '1', 'max': '1'}}})['price_errors'] == {}

@@ -354,6 +354,19 @@ def test_released_target_missing_stops_after_three_reads_and_can_be_manually_res
     assert result['phase'] == 'resolved' and result['manual_result'] == 'released'
 
 
+def test_incomplete_status_responses_do_not_count_as_missing_instances(site_adapter, tmp_path):
+    site, adapter = site_adapter
+    site.target = True
+    adapter.console.settings.poll_seconds = .02
+    site.status_replies = [(200, {'code': 'Success', 'data': data})
+                           for data in ({}, {'list': None}, {'list': [], 'result_total': 1})]
+    store = Store(tmp_path)
+    store.write('rental-task.json', {'phase': 'accepted', 'target_uuid': TARGET,
+                                     'options': {'source_uuid': SOURCE}})
+    assert RentalEngine(adapter, store, config()).run(recover=True)['phase'] == 'completed'
+    assert len(site.status_queries) == 4 and not site.orders and not site.page_paths
+
+
 @pytest.mark.parametrize('status', ['removing','removed'])
 def test_explicitly_released_target_never_waits_for_copy(site_adapter, tmp_path, status):
     site, adapter = site_adapter
@@ -657,6 +670,18 @@ def test_exact_platform_price_is_recorded_without_a_price_cap(site_adapter):
     offer = adapter.offers(options, threading.Event())[0]
     quote = adapter.select(offer, options)
     assert float(quote["hourly"]) == 2.001
+    assert not site.orders
+
+
+def test_quote_must_still_match_at_the_final_pre_submit_check(site_adapter):
+    site, adapter = site_adapter
+    adapter.prepare(SOURCE)
+    options = config()
+    offer = adapter.offers(options, threading.Event())[0]
+    assert adapter.select(offer, options)
+    adapter.price_key = ('different-host', 1, 0, 'payg')
+    with pytest.raises(QuoteUnavailable):
+        adapter.create(offer, options, lambda: pytest.fail('No order should be submitted'))
     assert not site.orders
 
 
@@ -973,6 +998,21 @@ def test_individual_web_filter_can_quote_a_busy_host_with_a_different_display_al
     events = adapter.page.evaluate('window.toggles')
     assert any(e['all'] == ['RTX 4090'] for e in events)
     assert any(e['all'] == ['RTX 3090'] for e in events)
+    assert not site.orders
+
+
+def test_catalog_prices_wait_for_rows_from_the_selected_model_response(site_adapter):
+    site, adapter = site_adapter
+    adapter.prepare(SOURCE)
+    # Vue can render the new selection after the response and loading overlay
+    # have finished. The previous model's rows are still visible meanwhile.
+    adapter.page.evaluate("""()=>{const original=render; window.render=()=>{
+        if(allowedModels().join() === 'RTX 3090') setTimeout(original, 650);
+        else original();
+    };}""")
+    catalog = adapter.catalog(include_prices=True)
+    assert catalog['gpu_prices']['RTX 4090']['min'] == '2'
+    assert catalog['gpu_prices']['RTX 3090'] == {'min': '1', 'max': '1'}
     assert not site.orders
 
 

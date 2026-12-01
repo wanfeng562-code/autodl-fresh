@@ -277,8 +277,8 @@ class RentalEngine:
                         self._save(phase="submitted", message="正在提交创建并开机，请勿重复下单")
                     try:
                         target_uuid = self.adapter.create(offer, self.options, submitted)
-                    except QuoteUnavailable as exc:
-                        # Only a quote check before submitted() may retry. Once
+                    except InventoryUnavailable as exc:
+                        # Only a selection/quote check before submitted() may retry. Once
                         # an order might have gone out, preserve uncertainty.
                         if self.task.get("phase") in PENDING_PHASES:
                             raise

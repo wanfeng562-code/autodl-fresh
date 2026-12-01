@@ -76,14 +76,16 @@ class CloneConsole:
                 "browser_connected": bool(browser and browser.is_connected())}
 
     def _machine_request(self, request):
-        if urlsplit(request.url)[:2] == urlsplit(self.console.settings.console_url)[:2]:
-            token = request.headers.get("authorization")
-            if token:
-                self.authorization = token
-            if urlsplit(request.url).path == self.PRICE_PATH:
-                self._reset_quote()
-                self.price_latest = request
-        if urlsplit(request.url).path == self.MACHINE_PATH:
+        url = urlsplit(request.url)
+        if url[:2] != urlsplit(self.console.settings.console_url)[:2]:
+            return
+        token = request.headers.get("authorization")
+        if token:
+            self.authorization = token
+        if url.path == self.PRICE_PATH:
+            self._reset_quote()
+            self.price_latest = request
+        if url.path == self.MACHINE_PATH:
             self.machine_pending.add(request)
             self.machine_latest = request
             self.machine_loaded = None
@@ -317,9 +319,7 @@ class CloneConsole:
                     for index, name in enumerate(values):
                         self._check_cancel(cancel)
                         self.console.log(f"读取网页 GPU 报价 {index + 1}/{len(values)}：{name}")
-                        self._set_models([name])
-                        # Disabled (busy) hosts still display their price.
-                        rows = self._read_offers(include_unavailable=True)
+                        rows = self._catalog_offers(name, cancel)
                         if rows:
                             rates = [money(row.hourly_price) for row in rows]
                             prices[name] = {"min": str(min(rates)), "max": str(max(rates))}
@@ -334,6 +334,38 @@ class CloneConsole:
             # Region and host-table requests can finish before GPU-type options.
             self.page.wait_for_timeout(100)
         raise LayoutChanged("GPU 型号列表尚未加载完成，请检查网络后重试")
+
+    def _catalog_offers(self, name, cancel):
+        names = [name]
+        self._set_models(names)
+        if not self._request_has_models(names) or self.machine_loaded is not self.machine_latest:
+            self._refresh_models(names, cancel)
+        self._assert_inventory_filter(names)
+        request = self.machine_loaded
+        # Read the response that populated this filter. The table can still
+        # display the previous model, and display names may be vendor aliases.
+        try:
+            machines = request.response().json()["data"]["list"]
+            if not isinstance(machines, list):
+                raise ValueError
+            machine_ids = {str(row["machine_id"]) for row in machines if row.get("machine_id") is not None}
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise InventoryUnavailable("无法核对该型号报价所属的主机列表") from exc
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            self._check_cancel(cancel)
+            rows = self._read_offers(include_unavailable=True)
+            self._assert_inventory_filter(names)
+            if self.machine_loaded is not request:
+                break
+            # Older layouts may omit a machine ID. An exact model label still
+            # identifies its own quote; a display alias needs a matching ID.
+            if (rows and machines and all(row.machine_id in machine_ids or (
+                    len(machine_ids) < len(machines) and row.gpu_name == name) for row in rows)
+                    or not rows and not machines):
+                return rows
+            self.page.wait_for_timeout(100)
+        raise InventoryUnavailable("报价表格与当前型号的主机列表尚未同步")
 
     def _gpu_checkboxes(self):
         group = self.page.locator(self.FILTER).locator(".filter-item").filter(has_text="GPU型号")
@@ -388,6 +420,8 @@ class CloneConsole:
 
     def _set_models(self, names):
         self._assert_page()
+        if set(self._selected_models()) == set(names):
+            return
         checkboxes = self._gpu_checkboxes()
         # Select the new types first so switching a single type never waits on
         # an empty selection (which AutoDL interprets as all GPU types).
@@ -492,19 +526,25 @@ class CloneConsole:
             before = self.machine_sequence
             descending.click()
             self._wait_table(after=before)
-        last = options.gpu_names[-1]
+        self._refresh_models(options.gpu_names, cancel)
+        self._check_cancel(cancel)
+        return self._collect_offers(options, cancel)
+
+    def _refresh_models(self, names, cancel):
+        last = names[-1]
+        value = self.page.evaluate("name=>CSS.escape(name)", last)
+        control = self._gpu_checkboxes().and_(self.page.locator(f'input[value={value}]'))
         # Restore the final type immediately. In particular, do not wait for or
         # paginate the all-GPU response produced by unchecking the only type.
         for wanted in (False, True):
             self._check_cancel(cancel)
-            control = next(c for c in self._gpu_checkboxes().all() if c.input_value() == last)
+            if control.count() != 1:
+                raise InventoryUnavailable("目标 GPU 型号控件正在更新，将重新筛选")
             if control.is_checked() != wanted:
                 before = self.machine_sequence
                 control.locator("xpath=ancestor::label[1]").click()
                 if wanted:
-                    self._wait_table(after=before, models=options.gpu_names)
-        self._check_cancel(cancel)
-        return self._collect_offers(options, cancel)
+                    self._wait_table(after=before, models=names)
 
     def _collect_offers(self, options, cancel):
         found, previous = {}, None
@@ -639,11 +679,18 @@ class CloneConsole:
         return quote
 
     def create(self, offer: GPUOffer, options: RentalOptions, submitted):
-        self._assert_page()
-        quote = self._quoted_cost()
-        row = self._machine_row(offer.machine_id)
-        if not row.locator('input[type="radio"]').is_checked():
-            raise StockLost("选中主机已变化，正在重新检查库存", code="SelectionChanged")
+        try:
+            self._assert_page()
+            quote = self._quoted_cost()
+            row = self._machine_row(offer.machine_id)
+            if not row.locator('input[type="radio"]').is_checked():
+                raise StockLost("选中主机已变化，正在重新检查库存", code="SelectionChanged")
+            expected = (offer.machine_id, options.gpu_count, int(money(quote["expand_gb"]) * 1024**3), "payg")
+            if self.price_key != expected:
+                raise QuoteUnavailable("所选主机的实时报价已变化，未提交创建")
+        except PlaywrightTimeoutError as exc:
+            self.console._check_origin()
+            raise InventoryUnavailable("提交前的主机选择或报价暂未就绪，未提交创建") from exc
         # One persistent gate per work page. A new attempt replaces its state;
         # it never falls through a stack of closed guards from older attempts.
         if not self.order_guard_installed:
@@ -714,7 +761,7 @@ class CloneConsole:
                 data = request.post_data_json
                 info, price = data["instance_info"], data["price_info"]
                 valid = (urlsplit(request.url).path == self.ORDER_PATH
-                         and urlsplit(request.url).netloc == urlsplit(self.console.settings.console_url).netloc
+                         and urlsplit(request.url)[:2] == urlsplit(self.console.settings.console_url)[:2]
                          and data["instance_uuid"] == options.source_uuid
                          and info["machine_id"] == price["machine_id"] == offer.machine_id
                          and info["charge_type"] == price["charge_type"] == "payg"
@@ -747,7 +794,7 @@ class CloneConsole:
             border-radius:12px}h1{font-size:26px}p{line-height:1.8}code{color:#23855d}</style>
             <main><h1>克隆实例已创建</h1><p>新实例：<code>""" + escape(uuid) + """</code></p>
             <p id="clone-progress">正在等待系统盘克隆和数据盘拷贝完成…</p>
-            <p>完成后将自动关闭本次专用浏览器。已在网页确认完成或释放？可回到应用直接手动确认。</p></main></html>""")
+            <p>完成后将自动关闭此工作页。已在网页确认完成或释放？可回到应用直接手动确认。</p></main></html>""")
         deadline = time.monotonic() + self.console.settings.timeout_seconds
         missing = 0
         while time.monotonic() < deadline:
@@ -799,7 +846,10 @@ class CloneConsole:
                 raise SessionExpired("登录已过期，请重新登录后继续核验新实例")
             if response.status != 200 or not isinstance(payload, dict) or payload.get("code") != "Success":
                 raise InventoryUnavailable("新实例状态请求暂未成功，将继续等待")
-            rows = (payload.get("data") or {}).get("list", [])
+            data = payload["data"]
+            rows = data["list"]
+            if not isinstance(rows, list) or (not rows and data.get("result_total", 0) not in (0, "0")):
+                raise InventoryUnavailable("新实例状态列表尚未就绪，将继续等待")
             if not rows:
                 return None
             if len(rows) != 1 or rows[0].get("uuid") != uuid:

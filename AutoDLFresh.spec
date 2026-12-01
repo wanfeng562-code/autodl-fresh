@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 from pathlib import Path
+from importlib.metadata import distribution
 import sys
 
 datas = [('autodl_fresh/data/gpu_quotes.json', 'autodl_fresh/data')]
@@ -8,6 +9,11 @@ binaries = []
 hiddenimports = []
 tmp_ret = collect_all('playwright')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+for name in ('paramiko', 'cryptography', 'bcrypt', 'PyNaCl', 'invoke', 'cffi', 'pycparser'):
+    dist = distribution(name)
+    for entry in dist.files or ():
+        if entry.parts[0].endswith('.dist-info') and entry.name.lower().startswith(('license', 'copying', 'notice')):
+            datas.append((str(dist.locate_file(entry)), f'ssh-licenses/{name}'))
 
 
 a = Analysis(
@@ -21,6 +27,7 @@ a = Analysis(
     runtime_hooks=[],
     excludes=['PyQt5', 'PyQt6'],
     noarchive=False,
+    module_collection_mode={'paramiko': 'py'},
     optimize=0,
 )
 # Qt on supported Windows versions uses the OS ICU API. A different ICU DLL

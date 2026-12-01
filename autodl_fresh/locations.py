@@ -10,8 +10,33 @@ DATA_FILES = (
     "settings.json", "auth.json", "pending.json", "scheduler.json", "history.json",
     "manual_resolutions.json", "recovery_events.json", "activity.log", "activity.previous.log",
     "rental-options.json", "rental-task.json", "rental-history.json",
-    "gpu-quotes.json",
+    "gpu-quotes.json", "inventory_known_hosts",
 )
+
+
+def _inventory_files(source):
+    from .inventory_archive import INSTANCE_ID, REPORT_ID
+    root = source / "inventory"
+    if root.is_symlink() or getattr(root, "is_junction", lambda: False)():
+        raise ValueError("核查目录链接无法迁移。")
+    if not root.exists():
+        return
+    for folder, dirs, files in os.walk(root, onerror=_raise_io_error):
+        relative = Path(folder).relative_to(root)
+        parts = relative.parts
+        for name in list(dirs):
+            path = Path(folder) / name
+            if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+                raise ValueError("核查归档含有目录链接，已停止迁移。")
+            if not ((not parts and INSTANCE_ID.fullmatch(name)) or (len(parts) == 1 and REPORT_ID.fullmatch(name))):
+                dirs.remove(name)
+        for name in files:
+            if (not parts and name == "index.json") or (len(parts) == 2 and name in {"report.json", "report.md"}):
+                yield Path("inventory") / relative / name
+
+
+def _raise_io_error(exc):
+    raise exc
 
 
 def default_directory() -> Path:
@@ -61,13 +86,18 @@ def migrate_data(source: Path, destination: Path, *, anchor: Path | None = None)
     destination.mkdir(parents=True, exist_ok=True)
     created = []
     try:
-        for name in DATA_FILES:
+        from itertools import chain
+        for name in chain(DATA_FILES, _inventory_files(source)):
             original = source / name
             if not original.exists():
                 continue
             if original.is_symlink() or not original.is_file():
                 raise ValueError(f"应用数据文件 {name} 类型异常，已停止切换目录。")
             target = destination / name
+            for parent in reversed(target.parents):
+                if parent.is_relative_to(destination) and not parent.exists():
+                    parent.mkdir()
+                    created.append(parent)
             with target.open("xb") as output:
                 created.append(target)
                 with original.open("rb") as input_file:
@@ -84,7 +114,10 @@ def migrate_data(source: Path, destination: Path, *, anchor: Path | None = None)
             os.fsync(file.fileno())
         os.replace(tmp, pointer)
     except Exception:
-        for target in created:
-            target.unlink(missing_ok=True)
+        for target in reversed(created):
+            if target.is_dir():
+                target.rmdir()
+            else:
+                target.unlink(missing_ok=True)
         raise
     return destination

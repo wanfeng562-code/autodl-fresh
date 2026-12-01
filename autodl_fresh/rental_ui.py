@@ -138,7 +138,7 @@ class RentalPanel(QWidget):
         recovery.addStretch()
         layout.addLayout(recovery)
         self.recovery_hint = text("已在网页确认克隆完成，或实例已释放 / 未创建时，可直接手动确认，无需等待自动核验。"
-                                  "确认后结束本次记录并关闭正在核验的专用浏览器；重新候租需手动开始。", "muted")
+                                  "确认后结束本次记录并关闭核验工作页；重新候租需手动开始。", "muted")
         layout.addWidget(self.recovery_hint)
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
@@ -279,14 +279,15 @@ class RentalPanel(QWidget):
         except (ValueError, RuntimeError) as exc:
             self.status.setText(str(exc))
 
-    def set_busy(self, busy, mode=""):
+    def set_busy(self, busy, mode="", *, task=None):
         self.busy = busy
         if mode or not busy:
             self.mode = mode
         self.config.setEnabled(not busy)
         self.stop_button.setEnabled(busy and self.mode in {"rental", "rental_probe"})
         self.stop_button.setText("停止读取" if busy and self.mode == "rental_probe" else "停止候租")
-        task = self.store.read("rental-task.json", {})
+        if task is None:
+            task = self.store.read("rental-task.json", {})
         pending = task.get("phase") in PENDING_PHASES
         target = bool(task.get("target_uuid"))
         self.start_button.setEnabled(not busy and not pending)
@@ -314,7 +315,7 @@ class RentalPanel(QWidget):
                 if task.get("target_uuid"):
                     self.details.appendPlainText("新实例：" + task["target_uuid"])
                 self._last_task_text = signature
-        self.set_busy(self.busy)
+        self.set_busy(self.busy, task=task)
 
     def _resolve(self):
         task = self.store.read("rental-task.json", {})
@@ -336,7 +337,7 @@ class RentalPanel(QWidget):
         }[outcome]
         result = QMessageBox.question(
             self, title, (f"新实例：{uuid}\n\n" if uuid else "") + description + "\n\n"
-            "确认后结束本次记录，停止等待并关闭本次核验的专用浏览器。不会自动重新下单。是否确认？",
+            "确认后结束本次记录，停止等待并关闭核验工作页。不会自动重新下单。是否确认？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         )
         if result != QMessageBox.StandardButton.Yes:
@@ -349,7 +350,7 @@ class RentalPanel(QWidget):
         if self.busy:
             self._confirmation_pending = True
             self.set_busy(True)
-            self.status.setText("已收到人工确认，正在结束核验并关闭专用浏览器…")
+            self.status.setText("已收到人工确认，正在结束核验并关闭工作页…")
             self.confirmation_requested.emit(outcome, task)
             return
         self.confirm_result(outcome, task)

@@ -26,7 +26,10 @@ class FakeConsole:
     def set(self, uuid, **kwargs):
         self.items = [replace(item, **kwargs) if item.uuid == uuid else item for item in self.items]
 
-    def start_no_gpu(self, uuid, accepted, submitted=None, *, refresh_all=False):
+    def start_no_gpu(self, uuid, accepted, submitted=None, *, refresh_all=False, prepared=None):
+        current = self.get(uuid)
+        if prepared:
+            prepared(current)
         self.events.append(("start", uuid))
         if self.reject:
             raise ActionRejected("无卡实例已占用")
@@ -108,6 +111,42 @@ def test_unchanged_countdown_is_not_success_and_halts_queue(tmp_path):
     assert sum(action == "start" for action, _ in console.events) == 1
 
 
+def test_shutdown_can_be_confirmed_before_the_countdown_has_reset(tmp_path):
+    store = Store(tmp_path)
+
+    class DelayedReset(FakeConsole):
+        after_stop = 0
+
+        def get(self, uuid):
+            current = super().get(uuid)
+            if self.events and self.events[-1] == ("stop", uuid):
+                assert store.pending()["phase"] == "accepted"
+                self.after_stop += 1
+                if self.after_stop == 1:
+                    return replace(current, remaining_seconds=2 * DAY)
+            return current
+
+    console = DelayedReset()
+    console.items = console.items[:1]
+    report = RefreshEngine(console, store, Settings()).run()
+    assert console.after_stop == 2
+    assert not report.errors and report.successes == 1 and not store.pending()
+    assert [action for action, _ in console.events] == ["start", "stop"]
+
+
+def test_pending_uses_countdown_read_at_power_on_not_initial_scan(tmp_path):
+    console, store = FakeConsole(ambiguous=True), Store(tmp_path)
+    uuid = console.items[0].uuid
+
+    def update_before_action(report):
+        if report.scan_complete:
+            console.set(uuid, remaining_seconds=DAY)
+
+    report = RefreshEngine(console, store, Settings(), changed=update_before_action).run()
+    assert report.errors and not report.successes
+    assert store.pending()["phase"] == "submitted" and store.pending()["before_seconds"] == DAY
+
+
 def test_ambiguous_start_cannot_be_automatically_repeated(tmp_path):
     console = FakeConsole(ambiguous=True)
     store = Store(tmp_path)
@@ -140,7 +179,7 @@ def test_preflight_failure_does_not_poison_future_runs(tmp_path):
     from autodl_fresh.browser import LayoutChanged
 
     class PreflightFailure(FakeConsole):
-        def start_no_gpu(self, uuid, accepted, submitted=None):
+        def start_no_gpu(self, uuid, accepted, submitted=None, *, refresh_all=False, prepared=None):
             raise LayoutChanged(f"无法唯一定位实例 {uuid}，已停止。")
 
     console = PreflightFailure()
@@ -271,3 +310,52 @@ def test_full_refresh_cancellation_still_cleans_up_the_current_instance(tmp_path
     report = RefreshEngine(console, Store(tmp_path), Settings(), cancel=cancel).run(refresh_all=True)
     assert report.cancelled and report.successes == 1
     assert [action for action, _ in console.events] == ["start", "stop"]
+
+
+def test_full_refresh_waits_out_stale_stopped_status_after_acceptance(tmp_path):
+    class DelayedBoot(FakeConsole):
+        stale_reads = 0
+
+        def start_no_gpu(self, uuid, accepted, submitted=None, *, refresh_all=False, prepared=None):
+            super().start_no_gpu(uuid, accepted, submitted, refresh_all=refresh_all, prepared=prepared)
+            self.stale_reads = 4
+
+        def get(self, uuid):
+            item = super().get(uuid)
+            if self.stale_reads:
+                self.stale_reads -= 1
+                return replace(item, status="已关机", no_gpu=False)
+            return item
+
+        def wait(self, uuid, predicate, label):
+            for _ in range(10):
+                item = self.get(uuid)
+                if predicate(item):
+                    return item
+            raise ConsoleError(f"等待{label}超时")
+
+    console = DelayedBoot()
+    console.items = [replace(console.items[0], remaining_seconds=15 * DAY - 60)]
+    report = RefreshEngine(console, Store(tmp_path), Settings()).run(refresh_all=True)
+    assert not report.errors
+    assert report.successes == 1
+    assert [event for event, _ in console.events] == ["start", "stop"]
+    assert console.items[0].status == "已关机"
+
+
+def test_cancel_during_preflight_never_confirms_power_on(tmp_path):
+    cancel = threading.Event()
+
+    class StopDuringPreflight(FakeConsole):
+        def start_no_gpu(self, uuid, accepted, submitted=None, *, refresh_all=False, prepared=None):
+            prepared(self.get(uuid))
+            cancel.set()
+            submitted()
+            self.events.append(("confirm", uuid))
+            accepted()
+
+    console, store = StopDuringPreflight(), Store(tmp_path)
+    report = RefreshEngine(console, store, Settings(), cancel=cancel).run()
+    assert report.cancelled
+    assert not console.events
+    assert not store.pending()

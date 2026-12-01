@@ -88,7 +88,8 @@ def test_missing_package_current_version_and_silent_auto_failure(tmp_path, monke
         monkeypatch.setattr(updater, "check_latest", lambda **kwargs: UpdateCheck(__version__, release_info(False)))
         window._check_updates(manual=True)
         wait_finished(window)
-        assert "尚未提供" in window.update_status_label.text()
+        assert "查看下载选项" in window.update_status_label.text()
+        assert "查看下载选项" in window.update_banner_text.text()
         assert not window.update_download_button.isEnabled()
         current = replace(release_info(), tag=f"v{__version__}", version=__version__)
         monkeypatch.setattr(updater, "check_latest", lambda **kwargs: UpdateCheck(__version__, current))
@@ -150,5 +151,32 @@ def test_startup_check_preference_is_saved_and_respected(tmp_path, monkeypatch):
         window.settings = replace(window.settings, auto_check_updates=True)
         window.check_updates_automatically()
         assert checks == [{"manual": False}]
+    finally:
+        dispose(window)
+
+
+def test_user_can_cancel_slow_check_and_unknown_download_size_stays_indeterminate(tmp_path, monkeypatch):
+    _app = QApplication.instance() or QApplication([])
+    window = MainWindow(Store(tmp_path))
+    window.timer.stop()
+
+    def checking(*, cancel):
+        assert cancel.wait(2)
+        raise UpdateCancelled()
+
+    monkeypatch.setattr(updater, "check_latest", checking)
+    try:
+        window._check_updates(manual=True)
+        assert not window.update_cancel_button.isHidden()
+        assert window.update_cancel_button.text() == "取消检查"
+        window.update_cancel_button.click()
+        wait_finished(window)
+        assert window.update_status_label.text() == "已取消检查更新。"
+        assert window.update_check_button.isEnabled()
+        window._update_download_progress(2097152, 0)
+        assert window.update_progress.maximum() == 0
+        assert "2.0 MiB" in window.update_status_label.text()
+        window._update_download_progress(2097152, 4194304)
+        assert window.update_progress.value() == 50
     finally:
         dispose(window)

@@ -17,6 +17,7 @@ from .browser_ui import show_login_saved
 
 class BrowserWorker(QThread):
     log = Signal(str)
+    scan_progress = Signal(int, int, object)
     updated = Signal(object)
     completed = Signal(object)
     failed = Signal(str)
@@ -25,10 +26,13 @@ class BrowserWorker(QThread):
     logged_in = Signal()
     rental_catalog = Signal(object)
     rental_updated = Signal(object)
+    inventory_question = Signal(object)
+    inventory_saved = Signal(object)
 
     def __init__(self, settings, store, mode, parent=None):
         super().__init__(parent)
-        if mode not in {"login", "preview", "refresh", "refresh_all", "resolve", "rental_probe", "rental", "rental_verify"}:
+        if mode not in {"login", "preview", "refresh", "refresh_all", "resolve", "rental_probe", "rental", "rental_verify",
+                        "inventory"}:
             raise ValueError("不支持的浏览器任务")
         self.settings = (replace(settings, browser_visibility="background", headless=True)
                          if mode in {"preview", "rental_probe"} else settings)
@@ -37,6 +41,7 @@ class BrowserWorker(QThread):
         self.cancel = threading.Event()
         self.save_login = threading.Event()
         self.rental_options = None
+        self.inventory_options = None
         from .rental import RentalConfirmation
         self.rental_confirmation = RentalConfirmation()
 
@@ -48,8 +53,13 @@ class BrowserWorker(QThread):
             with browser_session(self.settings, self.store, login=self.mode == "login",
                                  close_browser_on_exit=self.mode in {"rental", "rental_verify"}) as (console, context):
                 console.log = self.log.emit
+                if self.mode in {"preview", "refresh", "refresh_all"}:
+                    console.scan_progress = self.scan_progress.emit
                 for message in getattr(console, "browser_warnings", []):
                     self.log.emit(message)
+                if self.mode == "inventory":
+                    self._inventory(console)
+                    return
                 if self.mode.startswith("rental"):
                     from .rental_browser import CloneConsole
                     from .rental import RentalEngine
@@ -68,6 +78,7 @@ class BrowserWorker(QThread):
                                 adapter.prepare(self.rental_options.source_uuid)
                                 catalog_changed(adapter.catalog(include_prices=True, cancel=self.cancel,
                                                                 changed=catalog_changed), complete=True)
+                                self._refresh_saved_login(context)
                                 break
                             except InventoryUnavailable:
                                 if attempt == 2:
@@ -81,10 +92,7 @@ class BrowserWorker(QThread):
                             if task.get("phase") == "accepted":
                                 # Capture website state before replacing it with
                                 # the local wait page; notify before this I/O.
-                                try:
-                                    save_auth(context, self.store)
-                                except Exception:
-                                    self.log.emit("新实例已创建；登录态未能另存，现有登录文件保留。")
+                                self._refresh_saved_login(context)
                         result = RentalEngine(
                             adapter, self.store, self.rental_options, log=self.log.emit,
                             changed=rental_changed, cancel=self.cancel, confirmation=self.rental_confirmation,
@@ -93,8 +101,6 @@ class BrowserWorker(QThread):
                             if "登录" in result["message"]:
                                 self.auth_expired.emit()
                             self.failed.emit(result["message"])
-                    if self.mode == "rental_probe" or (self.mode == "rental" and not result.get("target_uuid")):
-                        save_auth(context, self.store)
                     return
                 if self.mode == "login":
                     console.page.goto(self.settings.console_url, wait_until="domcontentloaded")
@@ -135,13 +141,17 @@ class BrowserWorker(QThread):
                     self.store.set_pending({})
                     self.log.emit("已按你的人工确认核对关机状态并解除暂停。本次未执行开关机，可重新检查并刷新。")
                     return
+                def report_changed(report):
+                    if not report.finished_at:
+                        self.updated.emit(deepcopy(report))
+
                 engine = RefreshEngine(
                     console, self.store, self.settings, log=self.log.emit,
-                    changed=lambda report: self.updated.emit(deepcopy(report)), cancel=self.cancel,
+                    changed=report_changed, cancel=self.cancel,
                 )
                 report = engine.run(preview=self.mode == "preview", refresh_all=self.mode == "refresh_all")
                 if not report.errors and not report.cancelled:
-                    save_auth(context, self.store)
+                    self._refresh_saved_login(context)
                 if any("登录" in error for error in report.errors):
                     self.auth_expired.emit()
                 self.completed.emit(deepcopy(report))
@@ -157,6 +167,54 @@ class BrowserWorker(QThread):
                 self.log.emit("浏览器窗口已关闭；已保存的登录态不会被删除。")
             else:
                 self.failed.emit(str(exc))
+
+    def _ask_inventory(self, kind, instance, **details):
+        done = threading.Event()
+        question = dict(kind=kind, instance_id=instance.uuid, region=instance.region,
+                        done=done, answer=None, **details)
+        self.inventory_question.emit(question)
+        deadline = time.monotonic() + 120
+        while not done.wait(0.15):
+            if self.cancel.is_set() or time.monotonic() >= deadline:
+                done.set()
+                return None
+        return question.pop("answer", None)
+
+    def _inventory(self, console):
+        from .inventory_archive import InventoryArchive
+        from .inventory_run import run_inventory
+        from .inventory_ssh import SSHAccess, collect_inventory, normalize_roots, parse_ssh_command
+        roots = normalize_roots(self.inventory_options["roots"])
+        archive = InventoryArchive(self.store.root)
+
+        def collect(instance, command, password, *, require_identity=False):
+            host, port, username = parse_ssh_command(command)
+            def confirm(endpoint, algorithm, fingerprint):
+                return bool(self._ask_inventory("host_key", instance, endpoint=endpoint,
+                                                algorithm=algorithm, fingerprint=fingerprint))
+            access = SSHAccess(host, port, username, password, self.store.root / "inventory_known_hosts",
+                               confirm_host=confirm, expected_uuid=instance.uuid, require_identity=require_identity)
+            result = collect_inventory(access, roots, self.cancel, self.log.emit)
+            result["ssh_at_scan"] = {"host": host, "port": port, "username": username}
+            return result
+
+        def save(instance, result):
+            summary = archive.save(instance, result)
+            self.inventory_saved.emit(summary)
+
+        def manual(instance, command):
+            return self._ask_inventory("credentials", instance, command=command or "")
+
+        result = run_inventory(console, self.store, self.inventory_options["ids"], collect, save,
+                               self.cancel, self.log.emit, manual_access=manual)
+        self.log.emit(f"内容核查{'已停止' if result['cancelled'] else '结束'}，已保存 {result['saved']} 份清单，"
+                      f"{result['failed']} 台未完成。")
+
+    def _refresh_saved_login(self, context):
+        try:
+            save_auth(context, self.store)
+        except (OSError, PlaywrightError):
+            self.log.emit("登录态未能另存，已保留原登录文件。")
 
     def _native_login(self):
         native = NativeBrowser(self.settings, self.store)

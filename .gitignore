@@ -23,6 +23,8 @@ rental-options.json
 rental-task.json
 rental-history.json
 gpu-quotes.json
+inventory_known_hosts
+inventory/
 activity*.log
 browser-profile-*/
 browser-autodl-only-*/

@@ -118,7 +118,8 @@ def test_missing_quotes_obey_deadline_without_submitting_or_losing_retry_message
 
 
 @pytest.mark.parametrize('submitted', [False, True])
-def test_quote_loss_before_create_can_retry_but_a_submitted_order_remains_uncertain(tmp_path, submitted):
+@pytest.mark.parametrize('error', [QuoteUnavailable('报价已变化'), InventoryUnavailable('目标主机已消失')])
+def test_selection_loss_before_create_can_retry_but_a_submitted_order_remains_uncertain(tmp_path, submitted, error):
     store = Store(tmp_path)
     adapter = FakeClone(store)
     original, calls = adapter.create, []
@@ -127,7 +128,7 @@ def test_quote_loss_before_create_can_retry_but_a_submitted_order_remains_uncert
         if len(calls) == 1:
             if submitted:
                 before_submit()
-            raise QuoteUnavailable('报价已变化')
+            raise error
         return original(offer, config, before_submit)
     adapter.create = create
     result = engine(store, adapter).run()

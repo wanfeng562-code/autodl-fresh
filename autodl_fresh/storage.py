@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import threading
+import time
 from urllib.parse import urlsplit
 from .locations import configured_directory
 
@@ -64,6 +65,7 @@ class Store:
         self.root = root or data_directory()
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._log_lock = threading.Lock()
         self.auth_path = self.root / "auth.json"
 
     def read(self, name: str, default=None):
@@ -84,7 +86,15 @@ class Store:
                 json.dump(value, file, ensure_ascii=False, indent=2)
                 file.flush()
                 os.fsync(file.fileno())
-            os.replace(tmp, path)
+            # Windows can briefly deny replacement when another process holds the file.
+            for delay in (0.025, 0.05, 0.1, 0.2, None):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError as exc:
+                    if delay is None or getattr(exc, "winerror", None) not in {5, 32, 33}:
+                        raise
+                    time.sleep(delay)
             try:
                 path.chmod(0o600)
             except OSError:
@@ -136,7 +146,8 @@ class Store:
             self.write("history.json", [report.to_dict(), *history][:100])
 
     def log(self, text: str):
-        with self._lock:
+        # Appending UI messages can run while the worker saves a large history snapshot.
+        with self._log_lock:
             path = self.root / "activity.log"
             if path.exists() and path.stat().st_size > 2_000_000:
                 os.replace(path, self.root / "activity.previous.log")

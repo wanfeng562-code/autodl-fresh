@@ -267,3 +267,23 @@ def test_rental_session_ends_its_dedicated_browser_process_and_preserves_excepti
         native.process.wait(timeout=5)
     finally:
         close_native(native)
+
+
+def test_rental_session_attached_to_open_browser_closes_only_work_tab(tmp_path):
+    settings, store = Settings(), Store(tmp_path)
+    owner = NativeBrowser(settings, store)
+    try:
+        endpoint = owner.ensure_open()
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(endpoint, no_defaults=True)
+            browser.contexts[0].pages[0].goto('data:text/html,<title>Existing AutoDL tab</title>')
+        attached = NativeBrowser(settings, store)
+        with browser_session(settings, store, native=attached, close_browser_on_exit=True):
+            assert attached.process is None
+        assert owner.process.poll() is None
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(endpoint, no_defaults=True)
+            assert [page.title() for page in browser.contexts[0].pages] == ['Existing AutoDL tab']
+    finally:
+        close_native(owner)
+        owner.finish_owned_process()

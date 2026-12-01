@@ -6,6 +6,7 @@ import re
 
 SHANGHAI = timezone(timedelta(hours=8))
 DAY = 86400
+INSTANCE_ID = re.compile(r"(?<![A-Za-z0-9-])(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[A-Za-z0-9]{6,24}-[A-Za-z0-9]{6,16})(?![A-Za-z0-9-])")
 
 
 def now() -> datetime:
@@ -87,7 +88,8 @@ class RunReport:
 
 def retain_snapshot(report: RunReport, previous: RunReport | None) -> RunReport:
     """A failed/cancelled scan must not make previously known instances disappear."""
-    if report.scan_complete or report.instances or previous is None or not previous.instances:
+    if (report.scan_complete or report.instances or previous is None
+            or not (previous.instances or previous.scan_complete or previous.snapshot_at)):
         return report
     from copy import deepcopy
     from dataclasses import replace

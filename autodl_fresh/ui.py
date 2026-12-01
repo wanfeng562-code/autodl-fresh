@@ -6,10 +6,10 @@ import os
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import Qt, QTime, QTimer, QPointF, QStandardPaths, QUrl
+from PySide6.QtCore import QItemSelectionModel, Qt, QTime, QTimer, QPointF, QStandardPaths, QUrl
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
     QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTimeEdit, QVBoxLayout, QWidget,
@@ -23,6 +23,7 @@ from .storage import Store
 from .worker import BrowserWorker
 from .updater import RELEASES_URL, UpdateWorker
 from .rental_ui import RentalPanel
+from .inventory_ui import InventoryPanel
 from . import __version__
 
 
@@ -163,9 +164,10 @@ class MainWindow(QMainWindow):
         self._notified_rentals = set()
         self.rental_completed_uuid = ""
         self.report: RunReport | None = None
+        self._latest_report: RunReport | None = None
         self.auth_valid = store.auth_path.exists()
         self._quitting = False
-        self._scheduled_run = False
+        self.inventory_dialog = None
         self._shown_tray_hint = False
         self._current_page = 1
         self.setWindowTitle("AutoDL Fresh · 实例保活与 GPU 候租")
@@ -201,7 +203,7 @@ class MainWindow(QMainWindow):
         side.addSpacing(24)
         self.nav = QListWidget()
         self.nav.setObjectName("nav")
-        self.nav.addItems(["实例总览", "执行记录", "偏好设置", "使用指南", "GPU 候租"])
+        self.nav.addItems(["实例总览", "执行记录", "偏好设置", "使用指南", "GPU 候租", "内容核查"])
         self.nav.setSpacing(3)
         self.nav.setCurrentRow(0)
         self.nav.currentRowChanged.connect(lambda index: self.stack.setCurrentIndex(index))
@@ -248,10 +250,15 @@ class MainWindow(QMainWindow):
         self.rental_panel = RentalPanel(self.store)
         self.rental_panel.requested.connect(self._request_rental)
         self.rental_panel.stop_requested.connect(self._cancel)
-        self.rental_panel.logged.connect(self._rental_log)
+        self.rental_panel.logged.connect(self._log)
         self.rental_panel.confirmation_requested.connect(self._confirm_rental)
         self.rental_panel.task_resolved.connect(self._rental_updated)
         self.stack.addWidget(self.rental_panel)
+        self.inventory_panel = InventoryPanel(self.store)
+        self.inventory_panel.start_requested.connect(lambda options: self._start("inventory", inventory_options=options))
+        self.inventory_panel.read_requested.connect(lambda: self._start("preview"))
+        self.inventory_panel.stop_requested.connect(self._cancel)
+        self.stack.addWidget(self.inventory_panel)
         layout.addWidget(self.stack)
         bottom = QHBoxLayout()
         self.status_text = label("就绪 · 首先登录 AutoDL", "muted")
@@ -334,9 +341,12 @@ class MainWindow(QMainWindow):
         tools.addWidget(self.run_all_button)
         panel_layout.addLayout(tools)
         self.table_stack = QStackedWidget()
+        self._visible_ids = []
+        self._visible_cells = []
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["实例 / 名称", "主机", "状态", "距离释放", "处理结果", "网页页"])
         self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(68)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setShowGrid(False)
@@ -654,8 +664,12 @@ class MainWindow(QMainWindow):
         self.update_download_button.setEnabled(False)
         self.choose_directory_button.setEnabled(False)
         self.update_progress.setRange(0, 0 if worker.mode == "check" else 100)
+        self.update_progress.resetFormat()
         self.update_progress.setValue(0)
         self.update_progress.show()
+        self.update_cancel_button.setText("取消检查" if worker.mode == "check" else "取消下载")
+        self.update_cancel_button.setEnabled(True)
+        self.update_cancel_button.show()
         worker.start()
 
     def _update_checked(self, result):
@@ -664,13 +678,13 @@ class MainWindow(QMainWindow):
         self.update_notes.setPlainText(release.notes)
         self.update_notes.setVisible(result.available)
         if result.available:
-            suffix = "可以下载 Windows 更新包。" if release.asset else "尚未提供 Windows 更新包，可打开发布页查看。"
+            suffix = "可以下载 Windows 更新包。" if release.asset else "请打开 GitHub 发布页查看下载选项。"
             self.update_status_label.setText(f"发现新版本 {release.version}（当前 {result.current}），{suffix}")
-            self.update_banner_text.setText(f"发现新版本 {release.version}，可以下载更新。")
+            self.update_banner_text.setText(f"发现新版本 {release.version}。{suffix}")
             self.update_banner.show()
             if self._notified_update_tag != release.tag:
                 self._notified_update_tag = release.tag
-                self.tray.showMessage("AutoDL Fresh 有新版本", f"{release.version} 已发布，可在偏好设置中下载更新。")
+                self.tray.showMessage("AutoDL Fresh 有新版本", f"{release.version} 已发布。{suffix}")
         else:
             message = f"当前已是最新正式版（{result.current}）。" if release.version == result.current else (
                 f"当前版本 {result.current}，GitHub 最新正式版 {release.version}，无需更新。")
@@ -692,14 +706,16 @@ class MainWindow(QMainWindow):
         self.downloaded_update = None
         self.update_folder_button.hide()
         self.update_status_label.setText("正在后台下载更新包…")
-        self.update_cancel_button.setText("取消下载")
-        self.update_cancel_button.setEnabled(True)
-        self.update_cancel_button.show()
         self._begin_update(UpdateWorker("download", release=self.latest_release, destination=path, parent=self))
 
     def _update_download_progress(self, received, total):
-        self.update_progress.setValue(min(100, int(received * 100 / max(total, 1))))
-        self.update_progress.setFormat(f"%p% · {received / 1048576:.1f} / {total / 1048576:.1f} MB")
+        if total <= 0:
+            self.update_progress.setRange(0, 0)
+            self.update_status_label.setText(f"正在下载更新包，已收到 {received / 1048576:.1f} MiB…")
+            return
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(min(100, int(received * 100 / total)))
+        self.update_progress.setFormat(f"%p% · {received / 1048576:.1f} / {total / 1048576:.1f} MiB")
 
     def _update_downloaded(self, path):
         self.downloaded_update = Path(path)
@@ -714,7 +730,8 @@ class MainWindow(QMainWindow):
             self.update_cancel_button.setText("正在取消…")
 
     def _update_cancelled(self):
-        self.update_status_label.setText("更新任务已取消，未完成的下载已清理。")
+        checking = self.update_worker and self.update_worker.mode == "check"
+        self.update_status_label.setText("已取消检查更新。" if checking else "下载已取消，临时文件已清理。")
 
     def _update_failed(self, message):
         self.update_status_label.setText(message)
@@ -762,7 +779,7 @@ class MainWindow(QMainWindow):
         elif not self.worker:
             self.rental_panel.confirm_result(outcome, task)
 
-    def _start(self, mode, *, scheduled=False, rental_options=None):
+    def _start(self, mode, *, scheduled=False, rental_options=None, inventory_options=None):
         if self._quitting:
             return
         if self._directory_switch_pending:
@@ -770,22 +787,31 @@ class MainWindow(QMainWindow):
             return
         if self.worker:
             return
-        if mode in {"refresh", "refresh_all", "resolve"}:
+        if mode in {"refresh", "refresh_all", "resolve", "inventory"}:
             from .rental import PENDING_PHASES
             if self.store.read("rental-task.json", {}).get("phase") in PENDING_PHASES:
-                self._log("候租的创建结果尚未核验，请先到 GPU 候租页处理。")
+                if not scheduled:
+                    self._log("候租的创建结果尚未核验，请先到 GPU 候租页处理。")
+                    if mode == "inventory":
+                        self.inventory_panel.show_progress("请先到 GPU 候租页核验上一次创建结果。")
                 return
         if mode != "login" and not self.auth_valid:
             self._log("请先登录 AutoDL 并保存登录态。")
             self.nav.setCurrentRow(0)
             return
-        self._scheduled_run = scheduled
+        if scheduled:
+            # Count a dispatched attempt; a pending rental defers the daily run.
+            self.store.write("scheduler.json", {"last_attempt": now().isoformat()})
         self.worker = BrowserWorker(replace(self.settings), self.store, mode, self)
         self.worker.rental_options = rental_options
+        self.worker.inventory_options = inventory_options
+        self.worker.inventory_question.connect(self._inventory_question)
+        self.worker.inventory_saved.connect(lambda _: self.inventory_panel.reload_reports())
         self.worker.rental_catalog.connect(self.rental_panel.catalog_ready)
         self.worker.rental_updated.connect(self._rental_updated)
-        self.worker.log.connect(self._log)
-        self.worker.updated.connect(self._receive_report)
+        self.worker.log.connect(self._browser_log)
+        self.worker.scan_progress.connect(self._scan_progress)
+        self.worker.updated.connect(self._work_report_received)
         self.worker.completed.connect(self._completed)
         self.worker.failed.connect(self._failed)
         self.worker.auth_expired.connect(self._auth_expired)
@@ -793,6 +819,7 @@ class MainWindow(QMainWindow):
         self.worker.logged_in.connect(self._logged_in)
         self.worker.finished.connect(self._worker_finished)
         self.rental_panel.set_busy(True, mode)
+        self.inventory_panel.set_busy(True, mode)
         for item in (self.login_button, self.preview_button, self.run_button, self.run_all_button, self.save_button, self.resolve_button):
             item.setEnabled(False)
         self.stop_button.show()
@@ -803,14 +830,97 @@ class MainWindow(QMainWindow):
                                      if mode.startswith("rental") else "正在检查全部分页…")
         self._log({"login": "打开手动登录窗口", "preview": "开始只读检查", "refresh": "开始检查并刷新",
                    "refresh_all": "开始全部刷新（不限剩余天数）", "resolve": "核对待处理实例是否已关机",
+                   "inventory": "开始逐台核查实例内容",
                    "rental_probe": "读取克隆页面 GPU 型号（不创建）", "rental": "开始 GPU 候租",
                    "rental_verify": "核验已创建实例（不重新下单）"}[mode])
         self.worker.start()
 
+    def _inventory_question(self, question):
+        worker = self.worker
+        if not worker or worker.mode != "inventory" or worker.cancel.is_set() or question["done"].is_set():
+            question["done"].set()
+            return
+        dialog = QDialog(self)
+        self.inventory_dialog = dialog
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        layout = QVBoxLayout(dialog)
+        identity = f"{question['instance_id']} · {question['region']}"
+        is_key = question["kind"] == "host_key"
+        command = password = None
+        if is_key:
+            dialog.setWindowTitle("首次连接此 SSH 主机")
+            detail = (f"{identity}\n\n{question['endpoint']}\n{question['algorithm']}　{question['fingerprint']}\n\n"
+                      "请核对主机指纹。信任后将保存到应用数据目录，供下次连接使用。")
+        else:
+            dialog.setWindowTitle("补充此实例的 SSH 登录信息")
+            detail = f"{identity}\n\n请从该实例的 AutoDL 控制台行复制 SSH 指令和密码。密码仅用于本次连接。"
+        title = QLabel()
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        title.setWordWrap(True)
+        title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        title.setText(detail)
+        layout.addWidget(title)
+        if not is_key:
+            command, password = QLineEdit(question["command"]), QLineEdit()
+            command.setReadOnly(bool(question["command"]))
+            command.setPlaceholderText("ssh -p 端口 用户名@主机")
+            password.setEchoMode(QLineEdit.EchoMode.Password)
+            form = QFormLayout()
+            form.addRow("SSH 指令", command)
+            form.addRow("密码", password)
+            layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok.setText("信任并连接" if is_key else "连接此实例")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消连接")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        def finished(code):
+            if not question["done"].is_set() and code == QDialog.DialogCode.Accepted and not worker.cancel.is_set():
+                question["answer"] = True if is_key else (command.text().strip(), password.text())
+            if password is not None:
+                password.clear()
+            question["done"].set()
+            self.inventory_dialog = None
+        dialog.finished.connect(finished)
+        timer = QTimer(dialog)
+        timer.setSingleShot(True)
+        timer.timeout.connect(dialog.reject)
+        timer.start(115000)
+        dialog.resize(520, dialog.sizeHint().height())
+        dialog.show()
+
+    def _scan_progress(self, page, count, total):
+        if total is None or total < count:
+            self.progress.setRange(0, 0)
+            detail = f"已读取 {count} 个实例"
+        else:
+            self.progress.setRange(0, max(total, 1))
+            self.progress.setValue(count if total else 1)
+            detail = f"已读取 {count} / {total} 个实例"
+        self.operation_label.setText(f"正在检查第 {page} 页 · {detail}")
+
+    def _work_report_received(self, report):
+        self.progress.setRange(0, 0)
+        self._receive_report(report)
+
+    def _browser_log(self, message):
+        self._log(message)
+        if self.worker and (self.worker.mode == "inventory" or
+                            (self.worker.mode == "preview" and self.stack.currentWidget() is self.inventory_panel)):
+            self.inventory_panel.show_progress(message)
+        if self.worker and self.worker.mode in {"preview", "refresh", "refresh_all"}:
+            self.operation_label.setText(message)
+
     def _rental_updated(self, task):
         self.rental_panel.show_task(task)
+        if self.worker and self.worker.cancel.is_set():
+            self.rental_panel.stop_button.setEnabled(False)
+        from .rental import PENDING_PHASES
+        if (task.get("phase") in PENDING_PHASES) != (not self.rental_pending_button.isHidden()):
+            self._update_status(rental=task)
         self.operation_label.setText(task.get("message", "正在候租…"))
-        self._update_status()
         uuid = task.get("target_uuid", "")
         if task.get("phase") == "completed" and uuid:
             self.rental_success_text.setText(("已由你确认克隆完成 · " if task.get("verification") == "manual"
@@ -831,10 +941,6 @@ class MainWindow(QMainWindow):
     def _open_rental_result(self):
         self._show()
         self.nav.setCurrentRow(4)
-
-    def _rental_log(self, message):
-        self._log(message)
-        self._update_status()
 
     def _auth_expired(self):
         self.auth_valid = False
@@ -863,8 +969,11 @@ class MainWindow(QMainWindow):
         self.stop_button.hide()
         self.progress.hide()
         self.rental_panel.set_busy(False)
-        if self.report:
-            self.rental_panel.set_instances(self.report.instances)
+        if self.inventory_dialog:
+            self.inventory_dialog.reject()
+        self.inventory_panel.set_busy(False)
+        if self._latest_report:
+            self.rental_panel.set_instances(self._latest_report.instances)
         self._update_status()
         if self._quitting and not self.update_worker:
             QApplication.quit()
@@ -872,11 +981,13 @@ class MainWindow(QMainWindow):
     def _cancel(self):
         if self.worker:
             self.worker.cancel.set()
+            if self.inventory_dialog:
+                self.inventory_dialog.reject()
             self.stop_button.setEnabled(False)
             self.rental_panel.stop_button.setEnabled(False)
             self._log("已结束登录等待，普通浏览器可以继续手动使用。" if self.worker.mode == "login"
                       else "已请求停止 GPU 型号和报价读取。" if self.worker.mode == "rental_probe"
-                      else "已请求停止候租；已创建的实例会继续等待克隆完成，随后关闭专用浏览器。" if self.worker.mode.startswith("rental")
+                      else "已请求停止候租；已创建的实例会继续等待克隆完成，随后关闭候租工作页。" if self.worker.mode.startswith("rental")
                       else "已请求停止；若本应用已开机，将先完成该实例的关机与核验。")
 
     def _resolve_pending(self):
@@ -894,14 +1005,10 @@ class MainWindow(QMainWindow):
             self._start("resolve")
 
     def _receive_report(self, report):
-        if self.report is None and not report.instances and not report.scan_complete:
-            for old in self.store.read("history.json", []):
-                if old.get("instances"):
-                    data = {**old, "instances": [Instance(**item) for item in old["instances"]]}
-                    self.report = RunReport(**data)
-                    break
-        self.report = retain_snapshot(report, self.report)
+        self.report = retain_snapshot(report, self._latest_report)
+        self._latest_report = self.report
         self.rental_panel.set_instances(self.report.instances)
+        self.inventory_panel.set_instances(self.report.instances)
         self._render_report()
 
     def _render_report(self):
@@ -909,7 +1016,9 @@ class MainWindow(QMainWindow):
             return
         report = self.report
         query = self.search.text().lower().strip()
-        filtered = [item for item in report.instances if query in (item.uuid + item.name + item.region).lower()]
+        filtered = report.instances
+        if query:
+            filtered = [item for item in filtered if query in (item.uuid + item.name + item.region).lower()]
         count = len(filtered)
         size = self.settings.page_size
         pages = max(1, (count + size - 1) // size)
@@ -924,29 +1033,11 @@ class MainWindow(QMainWindow):
         self.page_total.setText(f"/ {pages} 页")
         self.previous_page.setEnabled(self._current_page > 1)
         self.next_page.setEnabled(self._current_page < pages)
-        self.table.setRowCount(len(instances))
         self.table_stack.setCurrentIndex(0 if count else 1)
         if not count:
             self.empty_title.setText("没有匹配的实例" if query else "本次检查没有发现实例")
             self.empty_sub.setText("试试其他关键词。" if query else "请确认登录账号与实例列表；错误详情见执行记录。")
-        for row, instance in enumerate(instances):
-            outcome = report.outcomes.get(instance.uuid, instance.reason(
-                self.settings.threshold_days, refresh_all=report.refresh_all))
-            release = instance.release_text.replace("设置定时关机", "").replace("\n", " ").strip()
-            values = [f"{instance.name or '未命名实例'}\n{instance.uuid}", instance.region,
-                      instance.status + (" · 无卡" if instance.no_gpu else ""), release or "无法识别", outcome, str(instance.page)]
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setToolTip(value)
-                if column == 4:
-                    color = "#23855d" if outcome == "刷新成功" else "#ba7829" if outcome == "待刷新" else "#71847c"
-                    item.setForeground(QColor(color))
-                if column == 3 and outcome != "刷新成功" and instance.eligible(
-                    self.settings.threshold_days, refresh_all=report.refresh_all
-                ):
-                    item.setForeground(QColor("#b36b35"))
-                self.table.setItem(row, column, item)
-            self.table.setRowHeight(row, 68)
+        self._update_instance_rows(instances, report)
         self.metrics[0].setText(str(len(report.instances)))
         self.metrics[1].setText(str(sum(
             item.eligible(self.settings.threshold_days, refresh_all=report.refresh_all)
@@ -955,9 +1046,73 @@ class MainWindow(QMainWindow):
         self.metrics[2].setText(str(report.successes))
         self._snapshot_hint()
 
+    def _update_instance_rows(self, instances, report):
+        ids = [instance.uuid for instance in instances]
+        if self._visible_ids != ids:
+            self._remap_page_rows(ids)
+        cells = []
+        model = self.table.model()
+        role = Qt.ItemDataRole
+        for row, instance in enumerate(instances):
+            reason = instance.reason(self.settings.threshold_days, refresh_all=report.refresh_all)
+            outcome = report.outcomes.get(instance.uuid, reason)
+            outcome_color = "#23855d" if outcome == "刷新成功" else "#ba7829" if outcome == "待刷新" else "#71847c"
+            deadline_color = "#b36b35" if reason == "待刷新" and outcome != "刷新成功" else None
+            release = instance.release_text.replace("设置定时关机", "").replace("\n", " ").strip()
+            values = (
+                (f"{instance.name or '未命名实例'}\n{instance.uuid}", None), (instance.region, None),
+                (instance.status + (" · 无卡" if instance.no_gpu else ""), None),
+                (release or "无法识别", deadline_color), (outcome, outcome_color), (str(instance.page), None),
+            )
+            cells.append(values)
+            previous = self._visible_cells[row] if row < len(self._visible_cells) else ()
+            if values == previous:
+                continue
+            for column, (value, color) in enumerate(values):
+                if previous and (value, color) == previous[column]:
+                    continue
+                model.setItemData(model.index(row, column), {
+                    role.DisplayRole: value, role.ToolTipRole: value,
+                    role.ForegroundRole: QColor(color) if color else None,
+                })
+        self._visible_cells = cells
+
+    def _remap_page_rows(self, ids):
+        """Keep selections and the visible scroll anchor attached to instance IDs."""
+        old_ids = self._visible_ids
+        self._visible_ids = ids
+        selection = self.table.selectionModel()
+        selected = [old_ids[index.row()] for index in selection.selectedRows()]
+        current_row, current_column = self.table.currentRow(), self.table.currentColumn()
+        current_id = old_ids[current_row] if current_row >= 0 else None
+        top = self.table.rowAt(0)
+        top_id = old_ids[top] if 0 <= top < len(old_ids) else None
+        bar = self.table.verticalScrollBar()
+        scroll_value = bar.value()
+        horizontal = self.table.horizontalScrollBar().value()
+        offset = -self.table.rowViewportPosition(top) if top_id else 0
+        self.table.setRowCount(len(ids))
+        positions = {uuid: row for row, uuid in enumerate(ids)}
+        model = self.table.model()
+        selection.clear()
+        for uuid in selected:
+            if uuid in positions:
+                selection.select(model.index(positions[uuid], 0),
+                                 QItemSelectionModel.SelectionFlag.Rows | QItemSelectionModel.SelectionFlag.Select)
+        if current_id in positions:
+            selection.setCurrentIndex(model.index(positions[current_id], current_column),
+                                      QItemSelectionModel.SelectionFlag.NoUpdate)
+        if top_id in positions:
+            scroll_value = positions[top_id]
+            if self.table.verticalScrollMode() == QTableWidget.ScrollMode.ScrollPerPixel:
+                scroll_value = self.table.verticalHeader().sectionPosition(scroll_value) + offset
+        bar.setValue(scroll_value)
+        self.table.horizontalScrollBar().setValue(horizontal)
+
     def _search_changed(self):
         self._current_page = 1
         self._render_report()
+        self.table.scrollToTop()
 
     def _change_page(self, page):
         self._current_page = page
@@ -985,19 +1140,29 @@ class MainWindow(QMainWindow):
         self.table.scrollToTop()
 
     def _snapshot_hint(self):
+        if self.worker:
+            return
         prefix = ""
         if self.report:
             checked = datetime.fromisoformat(self.report.snapshot_at or self.report.started_at).strftime("%m-%d %H:%M")
             prefix = f"最近检查：{checked} · "
-            if self.report.errors and not self.report.scan_complete:
+            if self.report.errors and not self.report.scan_complete and self.report.snapshot_at:
                 prefix += "本轮失败，保留上次快照 · "
+            elif self.report.errors and not self.report.scan_complete:
+                prefix += "本轮未完成实例读取 · "
         scope = "本轮全部刷新：不限剩余天数，已关机、按量计费。" if self.report and self.report.refresh_all else (
             f"刷新条件：已关机、按量计费、距离释放不足 {self.settings.threshold_days} 天。")
         self.operation_label.setText(prefix + scope)
 
     def _completed(self, report):
         self._receive_report(report)
-        self._load_history()
+        entry = report.to_dict()
+        self.history.insert(0, entry)
+        self.history_table.insertRow(0)
+        self._set_history_row(0, entry)
+        if len(self.history) > 100:
+            del self.history[100:]
+            self.history_table.setRowCount(100)
         if report.errors:
             self._failed("；".join(report.errors))
         elif report.cancelled:
@@ -1009,6 +1174,8 @@ class MainWindow(QMainWindow):
             self.store.write("scheduler.json", {"last_attempt": now().isoformat()})
 
     def _failed(self, message):
+        if self.worker and self.worker.mode == "inventory":
+            self.inventory_panel.show_progress(message)
         if self.worker and self.worker.mode.startswith("rental"):
             self.rental_panel.status.setText(message)
         self._log(f"需要处理：{message}")
@@ -1018,26 +1185,36 @@ class MainWindow(QMainWindow):
         self.history = self.store.read("history.json", [])
         self.history_table.setRowCount(len(self.history))
         for row, report in enumerate(self.history):
-            started = datetime.fromisoformat(report["started_at"])
-            status = "需要处理" if report["errors"] else "已停止" if report["cancelled"] else "完成"
-            successes = sum(value == "刷新成功" for value in report["outcomes"].values())
-            count = str(len(report["instances"])) if report["instances"] or report.get("scan_complete") else "未完成"
-            mode = "只读检查" if report["preview"] else "全部刷新" if report.get("refresh_all") else "检查刷新"
-            for column, value in enumerate([started.strftime("%m-%d %H:%M"), mode, count, str(successes), status]):
-                item = QTableWidgetItem(value)
-                item.setToolTip("；".join(report["errors"]) or status)
-                self.history_table.setItem(row, column, item)
+            self._set_history_row(row, report)
         if self.report is None and self.history:
-            self._display_history(0)
+            self._receive_report(self._history_report(0))
 
-    def _display_history(self, row):
-        data = dict(self.history[row])
-        data["instances"] = [Instance(**item) for item in data["instances"]]
-        self._receive_report(RunReport(**data))
+    def _set_history_row(self, row, report):
+        started = datetime.fromisoformat(report["started_at"])
+        status = "需要处理" if report["errors"] else "已停止" if report["cancelled"] else "完成"
+        successes = sum(value == "刷新成功" for value in report["outcomes"].values())
+        count = str(len(report["instances"])) if report["instances"] or report.get("scan_complete") else "未完成"
+        mode = "只读检查" if report["preview"] else "全部刷新" if report.get("refresh_all") else "检查刷新"
+        for column, value in enumerate([started.strftime("%m-%d %H:%M"), mode, count, str(successes), status]):
+            item = QTableWidgetItem(value)
+            item.setToolTip("；".join(report["errors"]) or status)
+            self.history_table.setItem(row, column, item)
+
+    def _history_report(self, row):
+        def decode(data):
+            return RunReport(**{**data, "instances": [Instance(**item) for item in data["instances"]]})
+
+        report = decode(self.history[row])
+        if not report.scan_complete and not report.instances:
+            for older in self.history[row + 1:]:
+                if older.get("scan_complete") or older.get("instances"):
+                    return retain_snapshot(report, decode(older))
+        return report
 
     def _history_selected(self, row, column):
         if not self.worker:
-            self._display_history(row)
+            self.report = self._history_report(row)
+            self._render_report()
             self.nav.setCurrentRow(0)
             self._log("正在显示历史快照；请重新检查以获取实时状态。")
 
@@ -1104,10 +1281,11 @@ class MainWindow(QMainWindow):
         self._quitting = True
         QApplication.quit()
 
-    def _update_status(self):
+    def _update_status(self, *, rental=None):
         pending = self.store.pending()
         from .rental import PENDING_PHASES
-        rental = self.store.read("rental-task.json", {})
+        if rental is None:
+            rental = self.store.read("rental-task.json", {})
         rental_pending = rental.get("phase") in PENDING_PHASES
         self.rental_pending_button.setVisible(rental_pending)
         self.resolve_button.setVisible(bool(pending))
@@ -1129,14 +1307,11 @@ class MainWindow(QMainWindow):
         self._snapshot_hint()
 
     def _tick(self):
-        if self._quitting or not self.auth_valid or self._directory_switch_pending:
+        if (self._quitting or self.worker or not self.auth_valid or self._directory_switch_pending
+                or not self.settings.schedule_enabled):
             return
         state = self.store.read("scheduler.json", {})
-        if self.worker:
-            return
         if schedule_due(self.settings, state.get("last_attempt", ""), now()):
-            # Record attempt before dispatch to avoid an error/relogin loop every 15 seconds.
-            self.store.write("scheduler.json", {"last_attempt": now().isoformat()})
             self._start("refresh", scheduled=True)
             return
 

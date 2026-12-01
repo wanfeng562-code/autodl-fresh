@@ -1,4 +1,5 @@
 from datetime import datetime
+import os
 
 import pytest
 
@@ -70,6 +71,35 @@ def test_corrupt_journal_does_not_silently_disappear(tmp_path):
     (tmp_path / "pending.json").write_text("corrupted", encoding="utf-8")
     with pytest.raises(RuntimeError):
         store.pending()
+
+
+@pytest.mark.parametrize("still_locked", [False, True])
+def test_journal_replacement_retries_windows_lock_without_losing_last_state(tmp_path, monkeypatch, still_locked):
+    store = Store(tmp_path)
+    store.set_pending({"phase": "accepted"})
+    replace = os.replace
+    attempts = []
+
+    def locked_replace(source, destination):
+        assert store.pending() == {"phase": "accepted"}
+        attempts.append(destination)
+        if still_locked or len(attempts) == 1:
+            error = PermissionError("file temporarily in use")
+            error.winerror = 5
+            raise error
+        return replace(source, destination)
+
+    monkeypatch.setattr("autodl_fresh.storage.os.replace", locked_replace)
+    monkeypatch.setattr("autodl_fresh.storage.time.sleep", lambda delay: None)
+    if still_locked:
+        with pytest.raises(PermissionError):
+            store.set_pending({"phase": "uncertain"})
+        assert store.pending() == {"phase": "accepted"}
+        assert len(attempts) == 5
+    else:
+        store.set_pending({"phase": "uncertain"})
+        assert store.pending() == {"phase": "uncertain"}
+        assert len(attempts) == 2
 
 
 def test_console_url_cannot_send_credentials_to_another_host():

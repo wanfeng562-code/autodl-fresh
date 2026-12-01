@@ -22,6 +22,7 @@ class FakeSite:
             dict(uuid="yzabcdef-45678901", name="第二页待刷新", status="已关机", release="1天01小时01分后释放", no_gpu=False),
         ]
         self.events = []
+        self.list_pages = []
         self.broken_total = False
         self.broken_columns = False
         self.no_reset = False
@@ -60,6 +61,7 @@ class FakeSite:
                 route.fulfill(status=302, headers={"Location": "http://127.0.0.1:18937/login"})
                 return
             page = int(parse_qs(parsed.query).get("page_index", ["1"])[0])
+            self.list_pages.append(page)
             route.fulfill(content_type="text/html; charset=utf-8", body=self.render(page))
             return
         route.abort()
@@ -73,13 +75,13 @@ class FakeSite:
               <td>{status}</td><td>按量计费</td><td>{item['release']}<br><button>设置定时关机</button></td>
               <td>{f'<button onclick="stop(\'{uuid}\')">关机</button>' if item['status']=='运行中' else ''}
               <button onclick="more('{uuid}')">更多</button></td></tr>''')
-        total = 5 if self.broken_total else 4
+        total = len(self.items) + int(self.broken_total)
         release_header = "其他" if self.broken_columns else "释放时间/停机时间"
         return f'''<!doctype html><meta charset="utf-8"><style>td{{padding:12px}} .el-message-box{{border:1px solid;padding:20px}} [hidden]{{display:none!important}}</style>
           <div class="loading-box instance-table"><div class="el-table instance-table"><div class="el-table__header-wrapper"><table><thead><tr>
           <th>实例ID /名称</th><th>状态</th><th>付费方式</th><th>{release_header}</th><th>操作</th>
           </tr></thead></table></div><div class="el-table__body-wrapper"><table><tbody>{''.join(rows)}</tbody></table></div></div>
-          <div class="el-pagination">共 {total} 条 <button class="btn-next" {'disabled' if page==2 else ''} onclick="location.href='?page_index=2&page_size=10'">下一页</button></div></div>
+          <div class="el-pagination">共 {total} 条 <button class="btn-next" {'disabled' if page * 2 >= len(self.items) else ''} onclick="location.href='?page_index={page+1}&page_size=10'">下一页</button></div></div>
           <div class="el-dropdown-menu" hidden><button onclick="start()">无卡模式开机</button></div>
           <div class="el-message-box" hidden><span id="message"></span><button onclick="submit()">确定</button></div>
           <script>
@@ -122,6 +124,9 @@ def test_real_adapter_reads_every_page_and_serially_refreshes(site_console, tmp_
     assert not report.errors, report.errors
     assert len(report.instances) == 4
     assert report.successes == 2
+    # Two overview pages, then one live read each for start preflight,
+    # observed running, stop preflight, and stopped/reset per instance.
+    assert len(site.list_pages) == 2 + 4 * report.successes
     assert site.events == [("start", site.items[0]["uuid"]), ("stop", site.items[0]["uuid"]),
                            ("start", site.items[3]["uuid"]), ("stop", site.items[3]["uuid"])]
 
@@ -132,6 +137,97 @@ def test_preview_has_no_power_requests(site_console, tmp_path):
     assert len(report.instances) == 4
     assert not report.errors
     assert site.events == []
+
+
+def test_next_page_waits_for_rows_when_table_temporarily_empties(site_console, monkeypatch):
+    site, console = site_console
+    render = site.render
+
+    def delayed(page):
+        markup = render(page)
+        if page == 1:
+            markup = markup.replace("location.href='?page_index=2&page_size=10'",
+                                    "this.disabled=true;document.querySelector('tbody').replaceChildren();"
+                                    "setTimeout(() => location.href='?page_index=2&page_size=10', 500)")
+        return markup
+
+    monkeypatch.setattr(site, "render", delayed)
+    assert [row.uuid for row in console.scan()] == [item["uuid"] for item in site.items]
+
+
+def test_pagination_retries_when_navigation_replaces_execution_context(site_console, monkeypatch):
+    from playwright.sync_api import Error as PlaywrightError
+    site, console = site_console
+    read_page = console._read_page
+    interrupted = False
+
+    def read(page):
+        nonlocal interrupted
+        if page == 2 and not interrupted:
+            interrupted = True
+            raise PlaywrightError("Execution context was destroyed, most likely because of a navigation")
+        return read_page(page)
+
+    monkeypatch.setattr(console, "_read_page", read)
+    assert [row.uuid for row in console.scan()] == [item["uuid"] for item in site.items]
+    assert interrupted
+
+
+@pytest.mark.parametrize("truly_empty", [True, False])
+def test_initial_empty_placeholder_requires_completed_list(site_console, monkeypatch, truly_empty):
+    site, console = site_console
+    render = site.render
+    if truly_empty:
+        site.items.clear()
+    responses = []
+
+    def list_response(route):
+        responses.append(route.request.post_data_json)
+        route.fulfill(json={"code": "Success", "data": {"list": [], "result_total": 0}})
+
+    console.page.route("**/api/v1/instance", list_response)
+
+    def placeholder(page):
+        markup = render(page)
+        if page != 1:
+            return markup
+        if truly_empty:
+            script = """setTimeout(() => fetch('/api/v1/instance', {method:'POST',
+                       headers:{'Content-Type':'application/json'}, body:'{"page_index":1}'}), 400);"""
+        else:
+            script = """const body = document.querySelector('tbody');
+                    const rows = body.innerHTML; body.innerHTML = '';
+                    const pager = document.querySelector('.el-pagination');
+                    const controls = pager.innerHTML;
+                    pager.innerHTML = '共 0 条<button class="btn-next" disabled>下一页</button>';
+                    setTimeout(() => { body.innerHTML = rows; pager.innerHTML = controls; }, 500);"""
+        if truly_empty:
+            markup = markup.replace("共 4 条", "共 0 条").replace("class=\"btn-next\"", "class=\"btn-next\" disabled")
+        markup = markup.replace('<div class="el-table__body-wrapper">',
+                                '<div class="el-table__empty-block">暂无数据</div><div class="el-table__body-wrapper">')
+        return f"{markup}<script>{script}</script>"
+
+    monkeypatch.setattr(site, "render", placeholder)
+    assert [row.uuid for row in console.scan()] == [item["uuid"] for item in site.items]
+    if truly_empty:
+        assert responses == [{"page_index": 1}]
+
+
+def test_pagination_total_is_independent_of_instance_name(site_console):
+    site, console = site_console
+    site.items[0]["name"] = "训练集共 120 条"
+    assert len(console.scan()) == len(site.items)
+
+
+def test_unhealthy_machine_is_excluded_even_if_instance_is_stopped(site_console, monkeypatch):
+    site, console = site_console
+    render = site.render
+    monkeypatch.setattr(site, "render", lambda page: render(page).replace(
+        "<th>状态</th>", "<th>健康状态</th><th>状态</th>"
+    ).replace("<td>已关机", "<td>异常</td><td>已关机").replace("<td>运行中", "<td>正常</td><td>运行中"))
+    console.open()
+    stopped = console.get(site.items[0]["uuid"])
+    assert stopped.blocked_reason and not stopped.eligible(3)
 
 
 @pytest.mark.parametrize("attribute", ["broken_total", "broken_columns"])
@@ -150,6 +246,14 @@ def test_login_expiry_is_detected(site_console):
         console.wait_ready()
 
 
+def test_console_origin_rejects_different_port_on_same_host(site_console):
+    _, console = site_console
+    console.page.route("http://127.0.0.1:18938/**", lambda route: route.fulfill(body="other service"))
+    console.page.goto("http://127.0.0.1:18938/console/instance/list")
+    with pytest.raises(SessionExpired):
+        console._check_origin()
+
+
 def test_server_rejection_halts_queue(site_console, tmp_path):
     site, console = site_console
     site.rejected = True
@@ -158,6 +262,18 @@ def test_server_rejection_halts_queue(site_console, tmp_path):
     assert report.errors
     assert site.events == []
     assert not store.pending()
+
+
+@pytest.mark.parametrize("status,body", [(503, {"code": "Unavailable"}), (200, {}), (200, [])])
+def test_ambiguous_power_response_keeps_pending_record(site_console, tmp_path, status, body):
+    site, console = site_console
+    console.page.route("**/api/v1/instance/power_on",
+                       lambda route: route.fulfill(status=status, json=body))
+    store = Store(tmp_path)
+    report = RefreshEngine(console, store, console.settings).run()
+    assert report.errors and "未能确认" in report.errors[0]
+    assert store.pending()["phase"] == "submitted"
+    assert not site.events
 
 
 def test_duplicate_id_across_pages_halts_before_any_mutation(site_console, tmp_path):
@@ -236,6 +352,37 @@ def test_lookup_after_moving_to_an_earlier_page_leaves_target_page_open(site_con
     assert console._row(target["uuid"]).count() == 1
 
 
+def test_moved_target_lookup_stops_on_match_and_reuses_its_new_page(site_console):
+    site, console = site_console
+    for i in range(8):
+        site.items.append(dict(site.items[0], uuid=f"server{i:03d}-12345678"))
+    progress = []
+    console.scan_progress = lambda *values: progress.append(values)
+    assert len(console.scan()) == 12
+    assert site.list_pages == [1, 2, 3, 4, 5, 6]
+    target = site.items.pop()
+    target.update(status="运行中", no_gpu=True)
+    site.items.insert(2, target)
+    site.list_pages.clear()
+    found = console.get(target["uuid"])
+    assert found.page == 2 and found.status == "运行中" and found.no_gpu
+    assert console._row(found.uuid).count() == 1
+    assert site.list_pages == [6, 1, 2]
+    assert console.locations[found.uuid] == 2
+    site.list_pages.clear()
+    target.update(status="已关机", no_gpu=False)
+    assert console.get(found.uuid).status == "已关机"
+    assert site.list_pages == [2]
+    assert progress == [(n, 2 * n, 12) for n in range(1, 7)]
+
+
+def test_cold_lookup_uses_the_already_read_first_page(site_console):
+    site, console = site_console
+    target = site.items[-1]
+    assert console.get(target["uuid"]).page == 2
+    assert site.list_pages == [1, 2]
+
+
 def test_full_refresh_rechecks_and_refreshes_time_sufficient_instances_across_pages(site_console, tmp_path):
     site, console = site_console
     site.items[1]["release"] = "14天23小时59分后释放"
@@ -248,14 +395,12 @@ def test_full_refresh_rechecks_and_refreshes_time_sufficient_instances_across_pa
 
 def test_full_refresh_rechecks_running_state_immediately_before_the_menu(site_console, tmp_path):
     site, console = site_console
-    original_get = console.get
-    calls = []
-    def changed_get(uuid):
-        calls.append(uuid)
-        if len(calls) == 2:
+    target = site.items[0]["uuid"]
+    def change_after_scan(report):
+        if report.scan_complete:
             site.items[0].update(status="运行中", no_gpu=False, release="关机15天后释放")
-        return original_get(uuid)
-    console.get = changed_get
-    report = RefreshEngine(console, Store(tmp_path), console.settings).run(refresh_all=True)
-    assert report.errors
-    assert site.events == []
+    report = RefreshEngine(console, Store(tmp_path), console.settings, changed=change_after_scan).run(refresh_all=True)
+    assert not report.errors and report.successes == 2
+    assert report.outcomes[target] == "状态已变化，跳过"
+    assert next(item for item in report.instances if item.uuid == target).status == "运行中"
+    assert all(uuid != target for action, uuid in site.events)

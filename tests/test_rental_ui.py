@@ -50,6 +50,32 @@ def test_panel_requires_budget_consent_and_current_source_catalog(tmp_path):
     app.processEvents()
 
 
+def test_monitoring_updates_keep_status_and_stop_state_without_rereading_journals(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    store = Store(tmp_path)
+    store.write("auth.json", {})
+    window = MainWindow(store)
+    window.timer.stop()
+    monkeypatch.setattr(BrowserWorker, "start", lambda self: None)
+    try:
+        window._start("rental")
+        with monkeypatch.context() as scope:
+            scope.setattr(store, "read", lambda *args: pytest.fail("Status should come from the worker event"))
+            message = {"phase": "monitoring", "message": "本轮暂无可用主机"}
+            window._rental_updated(message)
+            assert window.operation_label.text() == message["message"]
+            window._cancel()
+            window._rental_updated(message)
+            assert not window.rental_panel.stop_button.isEnabled()
+            window._tick()
+        window._worker_finished()
+    finally:
+        window._quitting = True
+        window.tray.hide()
+        window.close()
+        app.processEvents()
+
+
 def test_pending_creation_blocks_rental_and_enables_only_verification(tmp_path):
     app = QApplication.instance() or QApplication([])
     store = Store(tmp_path)

@@ -2,14 +2,17 @@ from dataclasses import replace
 import hashlib
 import io
 import json
+import socket
+import ssl
 import threading
+from urllib.error import URLError
 import zipfile
 
 import pytest
 
 from autodl_fresh.updater import (
-    GitHubHTTP, LATEST_API, REPOSITORY, UpdateCancelled, UpdateError, check_latest,
-    download_release, version_tuple,
+    GitHubHTTP, LATEST_API, LATEST_PAGE, RELEASES_URL, REPOSITORY, UpdateCancelled,
+    UpdateError, UpdateNetworkError, check_latest, download_release, version_tuple,
 )
 
 
@@ -38,6 +41,26 @@ class FixtureHTTP:
         self.urls.append(url)
         value = self.data[url]
         return value() if callable(value) else io.BytesIO(value)
+
+
+def release_page_fallback(*, page_url=f"{RELEASES_URL}/tag/v0.7.0"):
+    class Page(io.BytesIO):
+        def geturl(self):
+            return page_url
+
+        def read(self, *_):
+            pytest.fail("The fallback only needs the release tag, not the page body")
+
+    def rate_limited():
+        raise UpdateNetworkError("api.github.com HTTP 403")
+
+    content = package_bytes()
+    name = "AutoDLFresh-0.7.0-windows-x64.zip"
+    base = f"{RELEASES_URL}/download/v0.7.0"
+    digest = hashlib.sha256(content).hexdigest()
+    return FixtureHTTP({LATEST_API: rate_limited, LATEST_PAGE: Page,
+                        f"{base}/SHA256SUMS.txt": f"{digest}  {name}\n".encode(),
+                        f"{base}/{name}": content})
 
 
 def fixture_release(content=None):
@@ -163,3 +186,99 @@ def test_tls_redirects_and_rate_limits_do_not_weaken_download_rules():
     http.opener = Limited()
     with pytest.raises(UpdateError, match="请求受到限制"):
         http.open(LATEST_API)
+
+
+@pytest.mark.parametrize("content_length", [True, False])
+def test_api_limit_falls_back_to_tagged_checksum_and_verified_download(tmp_path, content_length):
+    http = release_page_fallback()
+    check = check_latest("0.6.0", http=http)
+    assert check.available and check.release.tag == "v0.7.0"
+    assert check.release.url == f"{RELEASES_URL}/tag/v0.7.0"
+    asset = check.release.asset
+    assert asset.size is None
+    assert http.urls == [LATEST_API, LATEST_PAGE, f"{RELEASES_URL}/download/v0.7.0/SHA256SUMS.txt"]
+    content = package_bytes()
+    stream = io.BytesIO(content)
+    stream.headers = {"Content-Length": str(len(content))} if content_length else {}
+    http.data[asset.url] = lambda: stream
+    progress = []
+    target = download_release(check.release, tmp_path / asset.name, http=http,
+                              progress=lambda *values: progress.append(values))
+    assert target.read_bytes() == content
+    assert progress[-1] == (len(content), len(content) if content_length else 0)
+
+
+def test_fallback_checks_current_version_without_downloading_any_asset():
+    http = release_page_fallback()
+    assert not check_latest("0.7.0", http=http).available
+    assert http.urls == [LATEST_API, LATEST_PAGE]
+
+
+@pytest.mark.parametrize("tag_url", [
+    f"{RELEASES_URL}/tag/v0.7.0-rc.1", f"{RELEASES_URL}/tag/v0.7.0?x",
+    "https://github.com/someone/else/releases/tag/v0.7.0", LATEST_PAGE,
+])
+def test_fallback_requires_same_repository_stable_tag(tag_url):
+    http = release_page_fallback(page_url=tag_url)
+    with pytest.raises(UpdateError):
+        check_latest("0.6.0", http=http)
+    assert http.urls == [LATEST_API, LATEST_PAGE]
+
+
+def test_fallback_hash_mismatch_preserves_download_and_missing_hash_disables_download(tmp_path):
+    http = release_page_fallback()
+    release = check_latest("0.6.0", http=http).release
+    target = tmp_path / release.asset.name
+    target.write_bytes(b"previous package")
+    http.data[release.asset.url] = b"truncated"
+    with pytest.raises(UpdateError, match="SHA-256"):
+        download_release(release, target, http=http)
+    assert target.read_bytes() == b"previous package"
+    assert not list(tmp_path.glob("*.part"))
+    http.data[f"{RELEASES_URL}/download/v0.7.0/SHA256SUMS.txt"] = b"no hash for windows"
+    assert check_latest("0.6.0", http=http).release.asset is None
+
+
+def test_stable_tag_still_reported_when_checksum_host_is_offline():
+    http = release_page_fallback()
+    def offline():
+        raise UpdateNetworkError("校验文件读取超时")
+    http.data[f"{RELEASES_URL}/download/v0.7.0/SHA256SUMS.txt"] = offline
+    checked = check_latest("0.6.0", http=http)
+    assert checked.available and checked.release.asset is None
+    assert "校验文件读取超时" in checked.release.notes
+
+
+def test_fallback_reports_both_unavailable_hosts_and_honors_cancellation():
+    http = release_page_fallback()
+    def timeout():
+        raise URLError(TimeoutError("fixture"))
+    http.data[LATEST_PAGE] = timeout
+    with pytest.raises(UpdateError, match=r"api.github.com HTTP 403.*github.com.*超时"):
+        check_latest("0.6.0", http=http)
+
+    cancel = threading.Event()
+    def cancelled():
+        cancel.set()
+        raise URLError(socket.gaierror("fixture"))
+    http.data[LATEST_API] = cancelled
+    http.urls.clear()
+    with pytest.raises(UpdateCancelled):
+        check_latest("0.6.0", http=http, cancel=cancel)
+    assert http.urls == [LATEST_API]
+
+
+@pytest.mark.parametrize(("reason", "hint"), [
+    (ssl.SSLCertVerificationError("fixture"), "证书校验失败"),
+    (socket.gaierror("fixture"), "域名解析失败"), (TimeoutError("fixture"), "超时"),
+    (OSError("tunnel connection failed: credentials@example.com"), "代理隧道连接失败"),
+])
+def test_connection_errors_describe_cause_without_proxy_secrets(reason, hint):
+    class Broken:
+        def open(self, request, **kwargs):
+            raise URLError(reason)
+    http = GitHubHTTP()
+    http.opener = Broken()
+    with pytest.raises(UpdateNetworkError, match=hint) as result:
+        http.open(LATEST_API)
+    assert "api.github.com" in str(result.value) and "credentials" not in str(result.value)

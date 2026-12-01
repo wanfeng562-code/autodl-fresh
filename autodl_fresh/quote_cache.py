@@ -51,8 +51,22 @@ class QuoteCache:
             if not isinstance(prices, dict):
                 continue
             previous = regions.get(key, {})
-            regions[key] = {**previous, **entry, "quote_origin": "local",
-                            "gpu_prices": {**previous.get("gpu_prices", {}), **prices}}
+            merged_prices = dict(previous.get("gpu_prices", {}))
+            for name, price in prices.items():
+                try:
+                    low, high = money(price["min"]), money(price["max"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if name in names and low <= high:
+                    merged_prices[name] = {"min": str(low), "max": str(high)}
+            regions[key] = {**previous, "gpu_names": names, "quote_origin": "local",
+                            "gpu_prices": merged_prices}
+            for field in ("checked_at", "updated_at"):
+                if isinstance(entry.get(field), str):
+                    regions[key][field] = entry[field]
+            for field in ("price_checked_at", "price_errors"):
+                if isinstance(entry.get(field), dict):
+                    regions[key][field] = {k: v for k, v in entry[field].items() if k in names and isinstance(v, str)}
         return {"regions": regions}
 
     def get(self, source):
@@ -60,15 +74,7 @@ class QuoteCache:
         names = entry.get("gpu_names", [])
         if not names or not isinstance(names, list) or any(not isinstance(n, str) for n in names):
             return None
-        prices = {}
-        quotes = entry.get("gpu_prices", {})
-        for name, price in (quotes if isinstance(quotes, dict) else {}).items():
-            try:
-                low, high = money(price["min"]), money(price["max"])
-                if name in names and low <= high:
-                    prices[name] = {"min": str(low), "max": str(high)}
-            except (KeyError, TypeError, ValueError):
-                continue
+        prices = {k: v for k, v in entry.get("gpu_prices", {}).items() if k in names}
         return {**entry, "source": source if isinstance(source, dict) else source.to_dict(),
                 "gpu_names": list(dict.fromkeys(names)), "gpu_prices": prices, "from_cache": True}
 
@@ -82,8 +88,11 @@ class QuoteCache:
         dates = {name: date for name, date in previous.get("price_checked_at", {}).items() if name in names}
         timestamp = now().isoformat()
         dates.update({name: timestamp for name in data.get("gpu_prices", {})})
+        errors = {name: error for name, error in previous.get("price_errors", {}).items()
+                  if name in names and name not in data.get("gpu_prices", {})}
+        errors.update(data.get("price_errors", {}))
         entry = {**previous, "quote_origin": "local", "gpu_names": names, "gpu_prices": prices, "price_checked_at": dates,
-                 "price_errors": data.get("price_errors", {}), "updated_at": timestamp}
+                 "price_errors": errors, "updated_at": timestamp}
         if complete:
             entry["checked_at"] = timestamp
         local = self._local()
