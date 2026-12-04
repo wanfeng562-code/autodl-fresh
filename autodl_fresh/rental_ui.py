@@ -289,17 +289,21 @@ class RentalPanel(QWidget):
         if task is None:
             task = self.store.read("rental-task.json", {})
         pending = task.get("phase") in PENDING_PHASES
+        clone_pending = pending and task.get("kind") != "new"
         target = bool(task.get("target_uuid"))
         self.start_button.setEnabled(not busy and not pending)
-        self.verify_button.setEnabled(not busy and pending and target)
-        can_confirm = pending and not self._confirmation_pending and (
+        self.verify_button.setEnabled(not busy and clone_pending and target)
+        can_confirm = clone_pending and not self._confirmation_pending and (
             not busy or self.mode in {"rental", "rental_verify"} and target)
         self.complete_button.setEnabled(can_confirm and target)
         self.resolve_button.setEnabled(can_confirm)
         self.resolve_button.setText("确认实例已释放" if target else "确认未创建实例")
-        self.recovery_hint.setVisible(pending)
+        self.recovery_hint.setVisible(clone_pending)
 
     def show_task(self, task, *, startup=False):
+        if task.get("kind") == "new":
+            self.set_busy(self.busy, task=task)
+            return
         if task.get("phase") not in PENDING_PHASES:
             self._confirmation_pending = False
         if task.get("verification") == "manual":

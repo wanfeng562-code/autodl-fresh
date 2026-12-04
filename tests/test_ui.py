@@ -70,8 +70,14 @@ def test_ui_settings_report_and_search(tmp_path):
     app = QApplication.instance() or QApplication([])
     window = MainWindow(Store(tmp_path))
     window.timer.stop()
-    assert window.stack.count() == window.nav.count() == 6
-    assert window.stack.widget(5) is window.inventory_panel
+    assert window.stack.count() == window.nav.count() == 7
+    assert [window.nav.item(i).text() for i in range(window.nav.count())] == [
+        "实例总览", "租用新实例", "GPU 候租", "内容核查", "执行记录", "偏好设置", "使用指南",
+    ]
+    window._open_updates()
+    assert window.stack.currentWidget() is window.preferences_page
+    window._open_rental_result()
+    assert window.stack.currentWidget() is window.rental_panel
     assert not window.settings.schedule_enabled
     report = RunReport(instances=[
         Instance(uuid="abcdefgh-12345678", name="训练环境", status="已关机", charge="按量计费", remaining_seconds=2*DAY),

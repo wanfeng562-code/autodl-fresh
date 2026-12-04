@@ -23,6 +23,7 @@ from .storage import Store
 from .worker import BrowserWorker
 from .updater import RELEASES_URL, UpdateWorker
 from .rental_ui import RentalPanel
+from .new_rental_ui import NewRentalPanel
 from .inventory_ui import InventoryPanel
 from . import __version__
 
@@ -39,7 +40,7 @@ QLabel#brandSub { color: #a4bdb2; font-size: 12px; }
 QLabel#sideNote { color: #aac1b6; font-size: 12px; }
 QLabel#eyebrow { color: #289473; font-weight: 600; font-size: 11px; }
 QListWidget#nav { background: transparent; border: none; color: #a9c1b5; outline: none; }
-QListWidget#nav::item { height: 42px; padding-left: 18px; border-radius: 8px; margin: 2px 0; }
+QListWidget#nav::item { height: 37px; padding-left: 18px; border-radius: 8px; margin: 2px 0; }
 QListWidget#nav::item:selected { background: #29483b; color: #edfff6; font-weight: 600; border-left: 3px solid #66d6a4; }
 QListWidget#nav::item:hover { background: #203d31; }
 QFrame#card, QGroupBox { background: #fff; border: 1px solid #e0e9e4; border-radius: 10px; }
@@ -194,24 +195,20 @@ class MainWindow(QMainWindow):
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(200)
         side = QVBoxLayout(sidebar)
-        side.setContentsMargins(20, 32, 20, 22)
+        side.setContentsMargins(20, 24, 20, 18)
         brand_icon = Logo(42)
         side.addWidget(brand_icon)
-        side.addSpacing(14)
+        side.addSpacing(10)
         side.addWidget(label("AutoDL Fresh", "brand"))
         side.addWidget(label("让每一个实例，安心留存", "brandSub"))
-        side.addSpacing(24)
+        side.addSpacing(16)
         self.nav = QListWidget()
         self.nav.setObjectName("nav")
-        self.nav.addItems(["实例总览", "执行记录", "偏好设置", "使用指南", "GPU 候租", "内容核查"])
-        self.nav.setSpacing(3)
-        self.nav.setCurrentRow(0)
-        self.nav.currentRowChanged.connect(lambda index: self.stack.setCurrentIndex(index))
-        side.addWidget(self.nav)
+        self.nav.setSpacing(2)
+        side.addWidget(self.nav, 1)
         self.sidebar_update_button = button("检查更新", self._open_update_checker)
         side.addWidget(self.sidebar_update_button)
-        side.addWidget(label("LOCAL DESKTOP APP", "brandSub"))
-        side.addSpacing(10)
+        side.addSpacing(6)
         self.side_status = label("○  尚未连接 AutoDL", "sideNote")
         side.addWidget(self.side_status)
         side.addWidget(label(f"v{__version__}  /  本机运行", "brandSub"))
@@ -243,22 +240,38 @@ class MainWindow(QMainWindow):
         self.rental_success_banner.hide()
         layout.addWidget(self.rental_success_banner)
         self.stack = QStackedWidget()
-        self.stack.addWidget(self._overview())
-        self.stack.addWidget(self._records())
-        self.stack.addWidget(self._preferences())
-        self.stack.addWidget(self._guide())
+        self.overview_page = self._overview()
+        records_page = self._records()
+        self.preferences_page = self._preferences()
+        guide_page = self._guide()
         self.rental_panel = RentalPanel(self.store)
         self.rental_panel.requested.connect(self._request_rental)
         self.rental_panel.stop_requested.connect(self._cancel)
         self.rental_panel.logged.connect(self._log)
         self.rental_panel.confirmation_requested.connect(self._confirm_rental)
         self.rental_panel.task_resolved.connect(self._rental_updated)
-        self.stack.addWidget(self.rental_panel)
         self.inventory_panel = InventoryPanel(self.store)
         self.inventory_panel.start_requested.connect(lambda options: self._start("inventory", inventory_options=options))
         self.inventory_panel.read_requested.connect(lambda: self._start("preview"))
         self.inventory_panel.stop_requested.connect(self._cancel)
-        self.stack.addWidget(self.inventory_panel)
+        self.new_rental_panel = NewRentalPanel(self.store)
+        self.new_rental_panel.catalog_requested.connect(lambda options: self._start("new_rental_probe", rental_options=options))
+        self.new_rental_panel.start_requested.connect(lambda options: self._start("new_rental", rental_options=options))
+        self.new_rental_panel.stop_requested.connect(self._cancel)
+        self.new_rental_panel.resolve_requested.connect(self._resolve_new_rental)
+        for title, page in (
+            ("实例总览", self.overview_page),
+            ("租用新实例", self.new_rental_panel),
+            ("GPU 候租", self.rental_panel),
+            ("内容核查", self.inventory_panel),
+            ("执行记录", records_page),
+            ("偏好设置", self.preferences_page),
+            ("使用指南", guide_page),
+        ):
+            self.nav.addItem(title)
+            self.stack.addWidget(page)
+        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self._navigate(self.overview_page)
         layout.addWidget(self.stack)
         bottom = QHBoxLayout()
         self.status_text = label("就绪 · 首先登录 AutoDL", "muted")
@@ -267,6 +280,9 @@ class MainWindow(QMainWindow):
         layout.addLayout(bottom)
         row.addWidget(content, 1)
         self.setCentralWidget(root)
+
+    def _navigate(self, page):
+        self.nav.setCurrentRow(self.stack.indexOf(page))
 
     def _heading(self, layout, title, subtitle):
         layout.addWidget(label("AUTODL FRESH  /  WORKSPACE", "eyebrow"))
@@ -299,7 +315,7 @@ class MainWindow(QMainWindow):
         self.resolve_button = button("解除暂停", self._resolve_pending)
         self.resolve_button.hide()
         hero_row.addWidget(self.resolve_button)
-        self.rental_pending_button = button("查看候租", lambda: self.nav.setCurrentRow(4))
+        self.rental_pending_button = button("查看候租", self._open_pending_rental)
         self.rental_pending_button.hide()
         hero_row.addWidget(self.rental_pending_button)
         self.login_button = button("登录 AutoDL", self._login, True)
@@ -610,7 +626,7 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip("AutoDL Fresh · 实例保活助手")
         menu = QMenu(self)
         for text, handler in [("显示主窗口", self._show), ("只读检查", lambda: self._start("preview")),
-                              ("GPU 候租", lambda: (self._show(), self.nav.setCurrentRow(4))),
+                              ("GPU 候租", lambda: (self._show(), self._navigate(self.rental_panel))),
                               ("检查并刷新", lambda: self._start("refresh")), ("检查更新", self._open_update_checker)]:
             action = QAction(text, self)
             action.triggered.connect(handler)
@@ -630,7 +646,7 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def _open_updates(self):
-        self.nav.setCurrentRow(2)
+        self._navigate(self.preferences_page)
         self.settings_scroll.ensureWidgetVisible(self.update_group)
 
     def _open_update_checker(self):
@@ -791,13 +807,13 @@ class MainWindow(QMainWindow):
             from .rental import PENDING_PHASES
             if self.store.read("rental-task.json", {}).get("phase") in PENDING_PHASES:
                 if not scheduled:
-                    self._log("候租的创建结果尚未核验，请先到 GPU 候租页处理。")
+                    self._log("上一次租用结果尚未核验，请先查看租用记录。")
                     if mode == "inventory":
-                        self.inventory_panel.show_progress("请先到 GPU 候租页核验上一次创建结果。")
+                        self.inventory_panel.show_progress("请先核验上一次创建结果。")
                 return
         if mode != "login" and not self.auth_valid:
             self._log("请先登录 AutoDL 并保存登录态。")
-            self.nav.setCurrentRow(0)
+            self._navigate(self.overview_page)
             return
         if scheduled:
             # Count a dispatched attempt; a pending rental defers the daily run.
@@ -809,6 +825,8 @@ class MainWindow(QMainWindow):
         self.worker.inventory_saved.connect(lambda _: self.inventory_panel.reload_reports())
         self.worker.rental_catalog.connect(self.rental_panel.catalog_ready)
         self.worker.rental_updated.connect(self._rental_updated)
+        self.worker.new_rental_updated.connect(self._new_rental_updated)
+        self.worker.new_rental_catalog.connect(self._new_rental_catalog_ready)
         self.worker.log.connect(self._browser_log)
         self.worker.scan_progress.connect(self._scan_progress)
         self.worker.updated.connect(self._work_report_received)
@@ -820,6 +838,7 @@ class MainWindow(QMainWindow):
         self.worker.finished.connect(self._worker_finished)
         self.rental_panel.set_busy(True, mode)
         self.inventory_panel.set_busy(True, mode)
+        self.new_rental_panel.set_busy(True, mode)
         for item in (self.login_button, self.preview_button, self.run_button, self.run_all_button, self.save_button, self.resolve_button):
             item.setEnabled(False)
         self.stop_button.show()
@@ -831,9 +850,42 @@ class MainWindow(QMainWindow):
         self._log({"login": "打开手动登录窗口", "preview": "开始只读检查", "refresh": "开始检查并刷新",
                    "refresh_all": "开始全部刷新（不限剩余天数）", "resolve": "核对待处理实例是否已关机",
                    "inventory": "开始逐台核查实例内容",
+                   "new_rental": "开始新实例候租",
+                   "new_rental_probe": "后台读取新实例的地区、型号、镜像与优惠券",
                    "rental_probe": "读取克隆页面 GPU 型号（不创建）", "rental": "开始 GPU 候租",
                    "rental_verify": "核验已创建实例（不重新下单）"}[mode])
         self.worker.start()
+
+    def _new_rental_updated(self, task):
+        self.new_rental_panel.show_task(task)
+        self._log(task["message"])
+        if task["phase"] in {"completed", "order_ready", "uncertain"}:
+            self.tray.showMessage("租用新实例", task["message"], QSystemTrayIcon.MessageIcon.Information, 15000)
+            QApplication.alert(self, 10000)
+
+    def _new_rental_catalog_ready(self, catalog):
+        self.new_rental_panel.catalog_ready(catalog)
+        self.new_rental_panel.status.setText("AutoDL 选项已更新。")
+
+    def _open_pending_rental(self):
+        task = self.store.read("rental-task.json", {})
+        self._navigate(self.new_rental_panel if task.get("kind") == "new" else self.rental_panel)
+
+    def _resolve_new_rental(self):
+        from .rental import PENDING_PHASES, confirm_rental_result
+        task = self.store.read("rental-task.json", {})
+        if self.worker or task.get("kind") != "new" or task.get("phase") not in PENDING_PHASES:
+            return
+        if QMessageBox.question(
+            self, "核对新实例租用记录",
+            "请先在 AutoDL 核对实例列表和订单。若看到新实例或未付款订单，请在网页中处理。"
+            "\n\n确认已经核对，并解除本次租用的暂停状态吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes:
+            resolved = confirm_rental_result(self.store, "new_checked", expected=task)
+            self.new_rental_panel.show_task(resolved)
+            self.rental_panel.set_busy(False)
+            self._update_status(rental=resolved)
 
     def _inventory_question(self, question):
         worker = self.worker
@@ -940,7 +992,7 @@ class MainWindow(QMainWindow):
 
     def _open_rental_result(self):
         self._show()
-        self.nav.setCurrentRow(4)
+        self._navigate(self.rental_panel)
 
     def _auth_expired(self):
         self.auth_valid = False
@@ -972,6 +1024,7 @@ class MainWindow(QMainWindow):
         if self.inventory_dialog:
             self.inventory_dialog.reject()
         self.inventory_panel.set_busy(False)
+        self.new_rental_panel.set_busy(False, task=self.store.read("rental-task.json", {}))
         if self._latest_report:
             self.rental_panel.set_instances(self._latest_report.instances)
         self._update_status()
@@ -985,7 +1038,10 @@ class MainWindow(QMainWindow):
                 self.inventory_dialog.reject()
             self.stop_button.setEnabled(False)
             self.rental_panel.stop_button.setEnabled(False)
+            self.new_rental_panel.stop_button.setEnabled(False)
             self._log("已结束登录等待，普通浏览器可以继续手动使用。" if self.worker.mode == "login"
+                      else "已请求停止读取新实例选项。" if self.worker.mode == "new_rental_probe"
+                      else "已请求停止新实例候租。若已经提交，将先确认收到的结果。" if self.worker.mode == "new_rental"
                       else "已请求停止 GPU 型号和报价读取。" if self.worker.mode == "rental_probe"
                       else "已请求停止候租；已创建的实例会继续等待克隆完成，随后关闭候租工作页。" if self.worker.mode.startswith("rental")
                       else "已请求停止；若本应用已开机，将先完成该实例的关机与核验。")
@@ -1174,6 +1230,8 @@ class MainWindow(QMainWindow):
             self.store.write("scheduler.json", {"last_attempt": now().isoformat()})
 
     def _failed(self, message):
+        if self.worker and self.worker.mode in {"new_rental", "new_rental_probe"}:
+            self.new_rental_panel.show_task({"phase": "failed", "message": message})
         if self.worker and self.worker.mode == "inventory":
             self.inventory_panel.show_progress(message)
         if self.worker and self.worker.mode.startswith("rental"):
@@ -1215,7 +1273,7 @@ class MainWindow(QMainWindow):
         if not self.worker:
             self.report = self._history_report(row)
             self._render_report()
-            self.nav.setCurrentRow(0)
+            self._navigate(self.overview_page)
             self._log("正在显示历史快照；请重新检查以获取实时状态。")
 
     def _save_settings(self):
@@ -1293,8 +1351,8 @@ class MainWindow(QMainWindow):
             self.hero_title.setText("有一个实例需要优先核验")
             self.hero_sub.setText(f"{pending['uuid']} · 点击“检查并刷新”继续核验。请勿重复手动开机。")
         elif rental_pending:
-            self.hero_title.setText("有一次 GPU 候租创建需要核验")
-            self.hero_sub.setText("点击“查看候租”自动核验，或手动确认克隆完成 / 实例已释放，即可结束本次记录。")
+            self.hero_title.setText("有一次租用结果需要核验")
+            self.hero_sub.setText("点击“查看候租”，在对应页面完成核验。")
         elif self.auth_valid:
             self.hero_title.setText("登录态已保存，可以开始检查")
             self.hero_sub.setText("只读检查可预览全部实例；启用每日计划后将按设定时间自动处理。")

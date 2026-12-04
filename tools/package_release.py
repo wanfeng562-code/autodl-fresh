@@ -31,7 +31,8 @@ def main():
     files = [file for file in app.rglob("*") if file.is_file()]
     private_names = {"auth.json", "settings.json", "pending.json", "scheduler.json", "history.json",
                      "rental-options.json", "rental-task.json", "rental-history.json", "gpu-quotes.json", "Preferences", "app.lock"}
-    if any(file.name in private_names or file.name == "inventory_known_hosts" or "inventory" in file.relative_to(app).parts
+    if any(file.name in private_names or file.name in {"inventory_known_hosts", "new-rental-options.json"}
+           or "inventory" in file.relative_to(app).parts
            or file.name.endswith(".log") or file.is_symlink() for file in files):
         raise SystemExit("Unexpected runtime/private data found in the release folder.")
     releases.mkdir(parents=True, exist_ok=True)

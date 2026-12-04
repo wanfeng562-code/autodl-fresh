@@ -28,14 +28,16 @@ class BrowserWorker(QThread):
     rental_updated = Signal(object)
     inventory_question = Signal(object)
     inventory_saved = Signal(object)
+    new_rental_updated = Signal(object)
+    new_rental_catalog = Signal(object)
 
     def __init__(self, settings, store, mode, parent=None):
         super().__init__(parent)
         if mode not in {"login", "preview", "refresh", "refresh_all", "resolve", "rental_probe", "rental", "rental_verify",
-                        "inventory"}:
+                        "inventory", "new_rental", "new_rental_probe"}:
             raise ValueError("不支持的浏览器任务")
         self.settings = (replace(settings, browser_visibility="background", headless=True)
-                         if mode in {"preview", "rental_probe"} else settings)
+                         if mode in {"preview", "rental_probe", "new_rental_probe", "new_rental"} else settings)
         self.store = store
         self.mode = mode
         self.cancel = threading.Event()
@@ -59,6 +61,9 @@ class BrowserWorker(QThread):
                     self.log.emit(message)
                 if self.mode == "inventory":
                     self._inventory(console)
+                    return
+                if self.mode in {"new_rental_probe", "new_rental"}:
+                    self._new_rental(console, context)
                     return
                 if self.mode.startswith("rental"):
                     from .rental_browser import CloneConsole
@@ -159,6 +164,8 @@ class BrowserWorker(QThread):
             self.log.emit(str(exc))
             if self.mode == "rental_probe":
                 self.rental_updated.emit({"phase": "cancelled", "message": "已停止读取 GPU 型号与参考报价"})
+            if self.mode == "new_rental_probe":
+                self.new_rental_updated.emit({"phase": "cancelled", "message": "已停止读取租用选项。"})
         except SessionExpired as exc:
             self.auth_expired.emit()
             self.failed.emit(str(exc))
@@ -167,6 +174,24 @@ class BrowserWorker(QThread):
                 self.log.emit("浏览器窗口已关闭；已保存的登录态不会被删除。")
             else:
                 self.failed.emit(str(exc))
+
+    def _new_rental(self, console, context):
+        from .new_rental import check_new_rental_available, run_new_rental
+        from .new_rental_browser import NewRentalConsole
+
+        if self.mode == "new_rental":
+            check_new_rental_available(self.store)
+        adapter = NewRentalConsole(console, self.cancel)
+        adapter.prepare_new()
+        if self.mode == "new_rental_probe":
+            self.new_rental_catalog.emit(adapter.read_catalog(self.rental_options))
+            self._refresh_saved_login(context)
+            return
+        config, options = self.rental_options
+        self.new_rental_updated.emit({"phase": "preparing", "message": "正在应用软件中保存的新实例配置。"})
+        result = run_new_rental(adapter, self.store, config, options, self.cancel, self.new_rental_updated.emit)
+        if result["phase"] in {"completed", "order_ready"}:
+            self._refresh_saved_login(context)
 
     def _ask_inventory(self, kind, instance, **details):
         done = threading.Event()

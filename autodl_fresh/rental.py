@@ -21,18 +21,21 @@ def _task_identity(task):
 
 def confirm_rental_result(store, outcome, *, expected):
     """Record a user's result without a browser or any further order."""
-    if outcome not in {"completed", "released", "not_created"}:
+    if outcome not in {"completed", "released", "not_created", "new_checked"}:
         raise ValueError("不支持的人工确认结果")
     task = store.read("rental-task.json", {})
     if task.get("phase") not in PENDING_PHASES or _task_identity(task) != _task_identity(expected):
         return task
+    if (outcome == "new_checked") != (task.get("kind") == "new"):
+        raise ValueError("请在对应的租用页面核验这笔记录")
     if outcome in {"completed", "released"} and not task.get("target_uuid"):
         raise ValueError("没有已创建的新实例 ID，请先核对是否创建")
     if outcome == "not_created" and task.get("target_uuid"):
         raise ValueError("平台已返回新实例 ID，请确认克隆完成或实例已释放")
     messages = {"completed": "已由用户确认克隆完成，本次候租已结束",
                 "released": "已由用户确认新实例已释放，本次候租已结束，可手动重新候租",
-                "not_created": "已由用户确认本次未创建实例，可手动重新候租"}
+                "not_created": "已由用户确认本次未创建实例，可手动重新候租",
+                "new_checked": "已由用户核对 AutoDL 中的实例和订单，本次新实例租用记录已解除暂停"}
     task.update(phase="completed" if outcome == "completed" else "resolved", verification="manual",
                 manual_result=outcome, message=messages[outcome], updated_at=now().isoformat())
     store.write("rental-task.json", task)
@@ -200,7 +203,8 @@ class RentalEngine:
     def run(self, *, recover=False):
         previous = self.store.read("rental-task.json", {})
         if recover:
-            if previous.get("phase") not in PENDING_PHASES or not previous.get("target_uuid"):
+            if (previous.get("phase") not in PENDING_PHASES or not previous.get("target_uuid")
+                    or previous.get("kind") == "new"):
                 raise ConsoleError("没有可自动核验的新实例 ID；请先在网页核对创建结果。")
             self.task = previous
             self.options = RentalOptions.from_dict(previous["options"])
