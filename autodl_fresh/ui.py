@@ -22,6 +22,7 @@ from .widgets import protect_settings_scroll
 from .storage import Store
 from .worker import BrowserWorker
 from .updater import RELEASES_URL, UpdateWorker
+from .update_install import launch_install, one_click_available
 from .rental_ui import RentalPanel
 from .new_rental_ui import NewRentalPanel
 from .inventory_ui import InventoryPanel
@@ -161,6 +162,7 @@ class MainWindow(QMainWindow):
         self.update_worker: UpdateWorker | None = None
         self.latest_release = None
         self.downloaded_update = None
+        self.verified_update = None
         self._notified_update_tag = ""
         self._notified_rentals = set()
         self.rental_completed_uuid = ""
@@ -558,12 +560,17 @@ class MainWindow(QMainWindow):
         self.update_cancel_button.hide()
         self.update_folder_button = button("打开下载目录", self._open_download_folder)
         self.update_folder_button.hide()
+        self.update_install_button = button("安装并重启", self._install_update, True)
+        self.update_install_button.hide()
         download_actions.addWidget(self.update_download_button)
+        download_actions.addWidget(self.update_install_button)
         download_actions.addWidget(self.update_cancel_button)
         download_actions.addWidget(self.update_folder_button)
         download_actions.addStretch()
         updates.addLayout(download_actions)
-        updates.addWidget(label("更新包在后台下载并校验。下载后请安全退出软件，再将整个文件夹解压到程序目录；登录态和设置保留。", "muted", True))
+        update_help = ("下载并校验完成后可安装并重启。新版启动确认后清理旧程序，登录态和设置保留。"
+                       if one_click_available() else "更新包在后台下载并校验。请安全退出软件，再解压更新。")
+        updates.addWidget(label(update_help, "muted", True))
         layout.addWidget(self.update_group)
         data = QGroupBox("数据目录")
         data_layout = QVBoxLayout(data)
@@ -678,6 +685,7 @@ class MainWindow(QMainWindow):
         self.update_check_button.setEnabled(False)
         self.sidebar_update_button.setEnabled(False)
         self.update_download_button.setEnabled(False)
+        self.update_install_button.setEnabled(False)
         self.choose_directory_button.setEnabled(False)
         self.update_progress.setRange(0, 0 if worker.mode == "check" else 100)
         self.update_progress.resetFormat()
@@ -720,7 +728,9 @@ class MainWindow(QMainWindow):
             self.update_status_label.setText("请使用 .zip 扩展名保存更新包。")
             return
         self.downloaded_update = None
+        self.verified_update = None
         self.update_folder_button.hide()
+        self.update_install_button.hide()
         self.update_status_label.setText("正在后台下载更新包…")
         self._begin_update(UpdateWorker("download", release=self.latest_release, destination=path, parent=self))
 
@@ -733,11 +743,32 @@ class MainWindow(QMainWindow):
         self.update_progress.setValue(min(100, int(received * 100 / total)))
         self.update_progress.setFormat(f"%p% · {received / 1048576:.1f} / {total / 1048576:.1f} MiB")
 
-    def _update_downloaded(self, path):
-        self.downloaded_update = Path(path)
-        self.update_status_label.setText(f"更新包已下载并通过校验：{path}。请安全退出软件后解压更新。")
+    def _update_downloaded(self, update):
+        self.verified_update = update
+        self.downloaded_update = update.path
+        ready = one_click_available()
+        next_step = "点击“安装并重启”继续。" if ready else "请安全退出软件后解压更新。"
+        self.update_status_label.setText(f"更新包已下载并通过校验：{update.path}。{next_step}")
         self.update_folder_button.show()
-        self.tray.showMessage("AutoDL Fresh 更新包已下载", "已通过完整性校验，可打开下载目录。请先安全退出软件再解压更新。")
+        self.update_install_button.setVisible(ready)
+        self.tray.showMessage("AutoDL Fresh 更新包已下载", f"已通过完整性校验。{next_step}")
+
+    def _install_update(self):
+        if not self.verified_update or self.update_worker or self._quitting or self._directory_switch_pending:
+            return
+        if self.worker:
+            self.update_status_label.setText("请先完成或停止正在运行的实例任务，再安装更新。")
+            return
+        try:
+            launch_install(self.verified_update)
+        except Exception as exc:
+            self.update_status_label.setText(f"无法开始一键安装。{exc}")
+            return
+        self.update_install_button.setEnabled(False)
+        try:
+            self._log("正在安全退出并安装更新。")
+        finally:
+            self._quit()
 
     def _cancel_update(self):
         if self.update_worker:
@@ -764,6 +795,7 @@ class MainWindow(QMainWindow):
         self.update_check_button.setEnabled(True)
         self.sidebar_update_button.setEnabled(True)
         self.update_download_button.setEnabled(bool(self.latest_release and self.latest_release.asset))
+        self.update_install_button.setEnabled(bool(self.verified_update))
         self.choose_directory_button.setEnabled(not bool(os.environ.get("AUTODL_FRESH_DATA_DIR")))
         if self._quitting and not self.worker:
             QApplication.quit()

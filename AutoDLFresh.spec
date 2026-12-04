@@ -4,6 +4,13 @@ from pathlib import Path
 from importlib.metadata import distribution
 import sys
 
+installer = Analysis(['run_installer.py'])
+installer_pyz = PYZ(installer.pure)
+installer_exe = EXE(
+    installer_pyz, installer.scripts, installer.binaries, installer.datas, [],
+    name='AutoDLFreshUpdater', console=False, icon=['assets\\app.ico'],
+)
+
 datas = [('autodl_fresh/data/gpu_quotes.json', 'autodl_fresh/data')]
 binaries = []
 hiddenimports = []
@@ -71,6 +78,7 @@ exe = EXE(
 )
 coll = COLLECT(
     exe,
+    installer_exe,
     a.binaries,
     a.datas,
     strip=False,

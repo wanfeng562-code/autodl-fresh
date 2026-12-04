@@ -21,6 +21,7 @@ import zipfile
 from PySide6.QtCore import QThread, Signal
 
 from . import __version__
+from .update_install import VerifiedUpdate
 
 REPOSITORY = "wanfeng562-code/autodl-fresh"
 RELEASES_URL = f"https://github.com/{REPOSITORY}/releases"
@@ -289,7 +290,7 @@ def _download_size(response, published_size):
     return size
 
 
-def download_release(release: ReleaseInfo, destination: Path, *, http=None, cancel=None, progress=None):
+def download_release(release: ReleaseInfo, destination: Path, *, http=None, cancel=None, progress=None, verified=None):
     if release.asset is None:
         raise UpdateError("此版本尚未提供 Windows 更新包，请打开发布页查看。")
     destination = Path(destination)
@@ -338,6 +339,8 @@ def download_release(release: ReleaseInfo, destination: Path, *, http=None, canc
         _cancelled(cancel)
         # Preserve any existing user file until the new package is verified.
         os.replace(temp, destination)
+        if verified is not None:
+            verified(VerifiedUpdate(destination, release.version, checksum))
         return destination
     except zipfile.BadZipFile as exc:
         raise UpdateError("下载的 ZIP 压缩包格式无效。") from exc
@@ -365,8 +368,8 @@ class UpdateWorker(QThread):
             if self.mode == "check":
                 self.checked.emit(check_latest(cancel=self.cancel))
             elif self.mode == "download":
-                path = download_release(self.release, self.destination, cancel=self.cancel, progress=self.progress.emit)
-                self.downloaded.emit(path)
+                download_release(self.release, self.destination, cancel=self.cancel,
+                                 progress=self.progress.emit, verified=self.downloaded.emit)
             else:
                 raise UpdateError("未知的更新任务。")
         except UpdateCancelled:

@@ -1,4 +1,5 @@
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 import threading
 import time
@@ -6,9 +7,10 @@ import time
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from autodl_fresh import __version__, updater, ui
+from autodl_fresh import __version__, app as desktop_app, updater, ui
 from autodl_fresh.storage import Store
 from autodl_fresh.ui import MainWindow
+from autodl_fresh.update_install import VerifiedUpdate
 from autodl_fresh.updater import ReleaseAsset, ReleaseInfo, UpdateCancelled, UpdateCheck, UpdateError
 
 FUTURE_VERSION = f"{int(__version__.split('.')[0]) + 1}.0.0"
@@ -48,10 +50,12 @@ def test_check_prompt_download_and_open_folder_do_not_interrupt_browser_work(tmp
     release = release_info()
     monkeypatch.setattr(updater, "check_latest", lambda **kwargs: UpdateCheck(__version__, release))
     target = tmp_path / release.asset.name
-    def download(info, destination, *, cancel, progress):
+    def download(info, destination, *, cancel, progress, verified):
         progress(5, 10)
-        destination.write_bytes(b"verified test fixture")
+        payload = b"verified test fixture"
+        destination.write_bytes(payload)
         progress(10, 10)
+        verified(VerifiedUpdate(destination, info.version, sha256(payload).hexdigest()))
         return destination
     monkeypatch.setattr(updater, "download_release", download)
     monkeypatch.setattr(ui.QFileDialog, "getSaveFileName", lambda *args: (str(target), "ZIP"))
@@ -76,6 +80,59 @@ def test_check_prompt_download_and_open_folder_do_not_interrupt_browser_work(tmp
         window.update_folder_button.click()
         assert opened == [tmp_path]
         app.processEvents()
+    finally:
+        dispose(window)
+
+
+def test_install_button_requires_verified_download_and_idle_instance_tasks(tmp_path, monkeypatch):
+    _app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ui, "one_click_available", lambda: True)
+    window = MainWindow(Store(tmp_path / "data"))
+    window.timer.stop()
+    actions = []
+    monkeypatch.setattr(ui, "launch_install", lambda update: actions.append(update))
+    monkeypatch.setattr(window, "_quit", lambda: actions.append("quit"))
+    update = VerifiedUpdate(tmp_path / "official.zip", FUTURE_VERSION, "a" * 64)
+    try:
+        assert window.update_install_button.isHidden()
+        window._install_update()
+        assert not actions
+        window._update_downloaded(update)
+        window._update_finished()
+        assert not window.update_install_button.isHidden()
+        window.worker = object()
+        window.update_install_button.click()
+        assert not actions
+        assert "先完成或停止" in window.update_status_label.text()
+        window.worker = None
+        window.update_install_button.click()
+        assert actions == [update, "quit"]
+        assert not window.update_install_button.isEnabled()
+    finally:
+        dispose(window)
+
+
+def test_startup_retries_when_windows_temporarily_locks_update_result(tmp_path, monkeypatch):
+    _app = QApplication.instance() or QApplication([])
+    window = MainWindow(Store(tmp_path / "data"))
+    work = tmp_path / "session"
+    work.mkdir()
+    reads = []
+
+    def read_result(_path):
+        reads.append(True)
+        if len(reads) == 1:
+            raise PermissionError("temporarily open by another process")
+        return {"version": __version__, "ok": True, "message": "安装成功"}
+
+    monkeypatch.setattr(desktop_app, "read_json", read_result)
+    monkeypatch.setattr(desktop_app, "discard_session", lambda _path: True)
+    try:
+        desktop_app._finish_update_startup(window, work, probe=False)
+        QTest.qWait(350)
+        assert len(reads) == 2
+        assert window.update_status_label.text() == "安装成功"
+        assert window.timer.isActive()
     finally:
         dispose(window)
 

@@ -1,6 +1,6 @@
 # Third-party notices and corresponding source
 
-AutoDL Fresh 0.8.3 uses independently licensed third-party software. The project's
+AutoDL Fresh 1.0.0 uses independently licensed third-party software. The project's
 non-commercial license applies only to the copyright holder's original work.
 It does **not** replace, narrow, or claim ownership over any third-party license.
 
@@ -19,8 +19,8 @@ No commercial Qt license is represented as having been acquired.
 Full license texts, including the GPLv3 text incorporated by LGPLv3 and embedded
 third-party attributions, are included under `licenses/third-party`.
 
-The [v0.8.3 release](https://github.com/wanfeng562-code/autodl-fresh/releases/tag/v0.8.3)
-offers [AutoDLFresh-0.8.3-third-party-sources.zip](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v0.8.3/AutoDLFresh-0.8.3-third-party-sources.zip), containing the complete,
+The [v1.0.0 release](https://github.com/wanfeng562-code/autodl-fresh/releases/tag/v1.0.0)
+offers [AutoDLFresh-1.0.0-third-party-sources.zip](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.0/AutoDLFresh-1.0.0-third-party-sources.zip), containing the complete,
 unmodified source archives for the Qt components shipped by this application:
 
 - [Qt Base 6.10.2](https://download.qt.io/official_releases/qt/6.10/6.10.2/submodules/qtbase-everywhere-src-6.10.2.tar.xz)
@@ -45,7 +45,7 @@ configuration. See the LICENSE exception protecting these third-party rights.
 
 ## Other components
 
-| Component | Version in 0.8.3 | Upstream license / notices |
+| Component | Version in 1.0.0 | Upstream license / notices |
 | --- | --- | --- |
 | CPython runtime | 3.12.4 | Python Software Foundation license and bundled third-party notices |
 | Playwright for Python / driver | 1.64.1 | Apache-2.0; upstream NOTICE and ThirdPartyNotices.txt |
@@ -54,6 +54,7 @@ configuration. See the LICENSE exception protecting these third-party rights.
 | greenlet | 3.5.6 | MIT and Python-derived license notices |
 | typing_extensions | 4.12.2 | PSF-2.0 |
 | PyInstaller bootloader | 6.19.0 | GPL-2.0-or-later with the upstream bootloader exception |
+| Inno Setup installer engine | 7.1.1 | [Inno Setup notices and source](https://github.com/jrsoftware/issrc/tree/is-7_1_1) |
 | Paramiko | 5.0.0 | LGPL-2.1, supplied as replaceable Python source in `_internal/paramiko` |
 | cryptography | 43.0.0 | Apache-2.0 or BSD-3-Clause |
 | bcrypt / PyNaCl | 5.0.0 / 1.6.2 | Apache-2.0, with the bundled libsodium notice |

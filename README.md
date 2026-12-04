@@ -2,12 +2,13 @@
 
 AutoDL 普通容器实例的中文桌面助手，支持实例保活、同地区 GPU 候租和服务器内容核查。
 
-**当前正式版 0.8.3** · Windows 10 / 11 x64 · **仅限非商业使用**
+**当前正式版 1.0.0** · Windows 10 / 11 x64 · **仅限非商业使用**
 
-0.8.3 支持在桌面端配置并候租新实例。基础镜像可按框架、Python 和加速环境筛选，已保存的配置会在库存刷新后自动恢复。
+1.0.0 提供 Windows 安装版和便携版。安装版支持开始菜单和系统卸载，两种版本都支持一键安装更新。
 
-[下载 Windows 正式版](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v0.8.3/AutoDLFresh-0.8.3-windows-x64.zip)
-| [发布说明](https://github.com/wanfeng562-code/autodl-fresh/releases/tag/v0.8.3)
+[下载 Windows 安装包](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.0/AutoDLFresh-1.0.0-windows-x64-setup.exe)
+| [下载便携 ZIP](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.0/AutoDLFresh-1.0.0-windows-x64.zip)
+| [发布说明](https://github.com/wanfeng562-code/autodl-fresh/releases/tag/v1.0.0)
 | [许可协议](LICENSE)
 | [更新日志](CHANGELOG.md)
 
@@ -114,7 +115,19 @@ AutoDL 普通容器实例的中文桌面助手，支持实例保活、同地区 
 
 主机列表以整表快照读取，选机按唯一主机 ID 定位，避免网页重排后一直等待旧行号。浏览器或工作页关闭时明确提示；已提交的订单仍保留待核验记录，不会自动重复下单。
 
-## 检查和下载更新
+## Windows 安装版
+
+运行 `AutoDLFresh-版本-windows-x64-setup.exe`。默认装到当前用户的 `%LOCALAPPDATA%\Programs\AutoDL Fresh`，安装向导可更改位置。可选桌面快捷方式和用户 PATH。勾选 PATH 后，在新开的终端输入 `AutoDLFresh` 即可启动。
+
+![Windows 安装向导](docs/windows-setup.png)
+
+从开始菜单搜索「AutoDL Fresh」即可打开。可以从搜索结果固定到「开始」或任务栏，一键更新后原固定入口继续指向安装位置。卸载可通过 Windows「已安装的应用」、开始菜单「卸载 AutoDL Fresh」或安装目录中的 `unins000.exe`，请先从托盘退出程序。登录态、设置和内容核查保存在独立的数据目录，卸载后可重新使用。
+
+![卸载确认窗口](docs/windows-uninstall.png)
+
+从便携版转为安装版时，先退出便携版，再运行安装程序。安装版会继续使用原数据目录和已启用的自启动设置。
+
+## 检查和安装更新
 
 侧栏、托盘菜单或「偏好设置 → 软件更新」都可进入检查更新。
 默认启动后在后台检查一次，可取消勾选「启动时自动检查更新」并保存。
@@ -126,9 +139,12 @@ AutoDL 普通容器实例的中文桌面助手，支持实例保活、同地区 
 文件大小、SHA-256 和程序包结构。失败或取消会清理本次临时文件，原有文件保留。
 可点击「打开下载目录」查看更新包。
 
-本版支持下载更新包，不会在实例操作期间替换运行中的程序。
-请先安全退出软件，再将整个文件夹解压到程序目录；数据目录中的登录态和设置保留。
-0.5.0 没有内置更新入口，首次升级到 0.6.0 请使用上方下载链接。
+从 0.8.4 起，Windows 版在下载并校验后可点击「安装并重启」。更新程序会安全退出当前版本，在原位置完整替换程序文件，并在新版窗口确认启动后清理旧程序。启动失败时会恢复并重新打开旧版。安装版的开始菜单、PATH、固定入口及卸载项沿用原位置。
+
+![从 0.8.5 升级到 1.0.0 的软件更新界面（模拟下载）](docs/windows-update.png)
+
+请先结束正在运行的实例任务。将数据目录、更新 ZIP 和个人文件放在程序目录之外，再进行一键安装。
+0.8.3 及更早版本需先从托盘退出，再手动解压并启动支持一键安装的版本。
 
 ## 执行与异常恢复
 
@@ -189,6 +205,14 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m ruff check autodl_fresh tests tools run_app.py
 ```
+
+运行 `build.ps1` 生成 Windows 便携包之后，可用 Inno Setup 编译安装包：
+
+```powershell
+.\.venv\Scripts\python.exe tools/build_windows_installer.py --compiler "C:\Path\To\ISCC.exe"
+```
+
+可传入 `--chinese-messages` 指定 Inno Setup 的简体中文翻译文件。正式发布时保留同版本的 Windows ZIP，供软件内更新使用。
 
 测试只访问本机模拟页面、临时专用浏览器和离屏 GUI，不使用用户登录态，
 不访问真实 AutoDL 实例，也不产生云费用。普通窗口测试需要允许 Edge 渲染进程的桌面环境。
