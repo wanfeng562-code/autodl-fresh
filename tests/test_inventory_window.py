@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 import time
 
+import pytest
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit
 
 from autodl_fresh import inventory_ssh, worker
@@ -9,7 +10,10 @@ from autodl_fresh.storage import Store
 from autodl_fresh.ui import MainWindow
 
 
-def test_panel_runs_worker_handles_instance_scoped_ssh_questions_and_indexes_reports(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("auto_trust", "has_address"), [(False, True), (True, True), (True, False)])
+def test_panel_runs_worker_handles_instance_scoped_ssh_questions_and_indexes_reports(
+    tmp_path, monkeypatch, auto_trust, has_address
+):
     app = QApplication.instance() or QApplication([])
     store = Store(tmp_path)
     store.write("auth.json", {})
@@ -30,10 +34,13 @@ def test_panel_runs_worker_handles_instance_scoped_ssh_questions_and_indexes_rep
         def inventory_connection(self, uuid):
             connection_calls.append(uuid)
             command = "ssh -p 12345 root@fixture.seetacloud.com"
-            return by_id[uuid], command, "" if uuid == sources[0].uuid else "platform-pass"
+            if uuid == sources[0].uuid:
+                return by_id[uuid], command if has_address else "", ""
+            return by_id[uuid], command, "platform-pass"
 
     def read_files(access, roots, cancel, progress):
         collected.append((access.expected_uuid, access.password, tuple(roots)))
+        assert access.require_identity == (access.expected_uuid == sources[0].uuid and not has_address)
         assert access.confirm_host("fixture.seetacloud.com:12345", "ssh-ed25519", "SHA256:test")
         return {"roots": roots, "partial": False, "warnings": [],
                 "entries": [{"path": "/root/项目/weights.pth", "type": "file", "size_bytes": 4096, "mtime": None}]}
@@ -48,6 +55,7 @@ def test_panel_runs_worker_handles_instance_scoped_ssh_questions_and_indexes_rep
         window.nav.setCurrentRow(window.stack.indexOf(panel))
         panel.select_all.click()
         panel.roots.setPlainText("/root/项目\n/root/autodl-tmp")
+        panel.auto_trust_host.setChecked(auto_trust)
         panel.consent.setChecked(True)
         panel.start_button.click()
         assert window.worker and window.worker.mode == "inventory" and panel.stop_button.isEnabled()
@@ -61,7 +69,11 @@ def test_panel_runs_worker_handles_instance_scoped_ssh_questions_and_indexes_rep
                 fields = dialog.findChildren(QLineEdit)
                 if fields:
                     command, password = fields
-                    assert command.isReadOnly() and command.text() == "ssh -p 12345 root@fixture.seetacloud.com"
+                    assert command.isReadOnly() == has_address
+                    if has_address:
+                        assert command.text() == "ssh -p 12345 root@fixture.seetacloud.com"
+                    else:
+                        command.setText("ssh -p 12345 root@fixture.seetacloud.com")
                     assert password.echoMode() == QLineEdit.EchoMode.Password
                     password.setText("manual-pass")
                 else:
@@ -71,7 +83,12 @@ def test_panel_runs_worker_handles_instance_scoped_ssh_questions_and_indexes_rep
             time.sleep(.01)
         assert window.worker is None
         assert connection_calls == list(by_id)
-        assert answered == [(sources[0].uuid, True), (sources[0].uuid, False), (sources[1].uuid, False)]
+        expected = [(sources[0].uuid, True)]
+        if not auto_trust or not has_address:
+            expected.append((sources[0].uuid, False))
+        if not auto_trust:
+            expected.append((sources[1].uuid, False))
+        assert answered == expected
         assert collected == [(sources[0].uuid, "manual-pass", ("/root/项目", "/root/autodl-tmp")),
                              (sources[1].uuid, "platform-pass", ("/root/项目", "/root/autodl-tmp"))]
         assert {s["instance_id"] for s in panel.summaries} == set(by_id)

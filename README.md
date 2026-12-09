@@ -2,13 +2,13 @@
 
 AutoDL 普通容器实例的中文桌面助手，支持实例保活、同地区 GPU 候租和服务器内容核查。
 
-**当前正式版 1.0.0** · Windows 10 / 11 x64 · **仅限非商业使用**
+**当前正式版 1.0.2** · Windows 10 / 11 x64 · **仅限非商业使用**
 
-1.0.0 提供 Windows 安装版和便携版。安装版支持开始菜单和系统卸载，两种版本都支持一键安装更新。
+提供 Windows 安装版和便携版。安装版支持开始菜单和系统卸载，两种版本都支持一键安装更新。
 
-[下载 Windows 安装包](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.0/AutoDLFresh-1.0.0-windows-x64-setup.exe)
-| [下载便携 ZIP](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.0/AutoDLFresh-1.0.0-windows-x64.zip)
-| [发布说明](https://github.com/wanfeng562-code/autodl-fresh/releases/tag/v1.0.0)
+[下载 Windows 安装包](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.2/AutoDLFresh-1.0.2-windows-x64-setup.exe)
+| [下载便携 ZIP](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.2/AutoDLFresh-1.0.2-windows-x64.zip)
+| [发布说明](https://github.com/wanfeng562-code/autodl-fresh/releases/tag/v1.0.2)
 | [许可协议](LICENSE)
 | [更新日志](CHANGELOG.md)
 
@@ -51,19 +51,23 @@ AutoDL 普通容器实例的中文桌面助手，支持实例保活、同地区 
 升级前先从托盘退出旧程序，再启动新版。已有登录态和设置继续使用；
 如启用了 Windows 自启动，在新版点一次「保存设置」更新启动路径。
 
-## 实例内容核查（0.8.0）
+## 实例内容核查
 
 ![两台同名实例的核查清单与跨实例文件搜索（模拟数据）](docs/inventory.png)
 
 1. 打开「内容核查 → 核查实例」，点击「读取实例」。可以勾选多台实例，同名机器用实例 ID 和「地区 / 主机」区分。
 2. 输入需要核查的 Linux 绝对目录，每行一个。默认核查数据盘 `/root/autodl-tmp`。如果代码或训练日志放在系统盘，可以加上项目路径，例如 `/root/workspace`。核查范围是这里填写的目录。[AutoDL 实例存储说明](https://www.autodl.com/docs/instance_data/)
 3. 勾选计费确认后点击「开始核查」。程序逐台处理，按需无卡开机。原先运行的实例继续运行；由程序开机的实例在本台核查结束后先关机并核验，再处理下一台。
-4. 首次 SSH 连接需要核对主机指纹。通常程序可以从选中实例的控制台记录读取连接信息；若页面没有提供完整信息，会提示补录。密码仅用于当次 SSH 连接。[AutoDL SSH 连接说明](https://www.autodl.com/docs/ssh/)
+4. 程序从选中实例的控制台记录读取 SSH 连接信息，并默认确认首次连接的指纹。若页面没有提供完整信息，会提示补录。密码仅用于当次 SSH 连接。[AutoDL SSH 连接说明](https://www.autodl.com/docs/ssh/)
 5. 在「已保存的清单」中搜索文件名或路径，例如 `best.pth`、`runs/`。结果会列出对应的实例 ID 和主机。报告可离线查看，旧扫描也保留在应用数据目录。
 
 将数据目录中的 **`inventory/index.json` 和同目录下的实例子目录** 一起交给 Codex 或其他 Agent。索引中的 `report_json` 和 `report_markdown` 是相对于索引的路径。可以这样提问：“找出所有含有 best.pth 的实例，按实例 ID、地区 / 主机和文件路径列出，再标出哪些清单只完成了部分扫描。”
 
-单次报告含核查当时的 SSH 地址、端口和用户名，方便后续对照控制台。目录汇总和权重、训练日志、配置文件等路径线索帮助定位实验。文件清单记录名称、类型、大小与修改时间。每台实例最多扫描 20,000 项、8 层目录，目录扫描时限为 120 秒。权限不足、达到边界等情况会在报告中标为部分完成。符号链接只登记条目。
+核查会遍历所选目录的完整可读树，记录所有枚举到的条目。连接超时、目录权限不足等原因会标为部分完成。符号链接本身会登记。批次结果会显示完整、部分、失败和未执行完的实例，可以查看具体原因并用「选择未完成」重选。
+
+默认自动确认 AutoDL 控制台所选实例的首次 SSH 指纹，前提是本次控制台响应已核对实例 ID 和 SSH 地址。关闭该选项后，可逐台核对指纹。控制台未提供地址时仍须人工确认，已保存指纹发生变化时会停止该实例的连接。
+
+`report.json` 的前几行提供 `line_index`。行号从 1 开始，包含首尾。索引列出完整条目区段、文件类型及实验线索类别的行号范围，每个条目占一行。例如，要定位权重文件，可以读取 `line_index.clue_paths["模型与权重"]` 的 `start_line` 到 `end_line`。`inventory/index.json` 同时提供每台实例最新报告的路径与行号索引。界面以分页浏览和搜索文件，完整记录保存在报告里。1.0.0 及更早版本生成的部分清单需要重新核查才能补齐。
 
 ## 租用新实例
 

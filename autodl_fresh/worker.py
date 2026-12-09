@@ -28,6 +28,7 @@ class BrowserWorker(QThread):
     rental_updated = Signal(object)
     inventory_question = Signal(object)
     inventory_saved = Signal(object)
+    inventory_finished = Signal(object)
     new_rental_updated = Signal(object)
     new_rental_catalog = Signal(object)
 
@@ -194,15 +195,24 @@ class BrowserWorker(QThread):
             self._refresh_saved_login(context)
 
     def _ask_inventory(self, kind, instance, **details):
+        from .inventory_ssh import InventorySSHError
+
         done = threading.Event()
         question = dict(kind=kind, instance_id=instance.uuid, region=instance.region,
                         done=done, answer=None, **details)
         self.inventory_question.emit(question)
         deadline = time.monotonic() + 120
         while not done.wait(0.15):
-            if self.cancel.is_set() or time.monotonic() >= deadline:
+            if self.cancel.is_set():
                 done.set()
                 return None
+            if time.monotonic() >= deadline:
+                done.set()
+                question["timed_out"] = True
+                break
+        if question.get("timed_out") and not self.cancel.is_set():
+            what = "确认 SSH 主机指纹" if kind == "host_key" else "输入 SSH 登录信息"
+            raise InventorySSHError(f"等待{what}超时，本台未读取文件。")
         return question.pop("answer", None)
 
     def _inventory(self, console):
@@ -210,11 +220,18 @@ class BrowserWorker(QThread):
         from .inventory_run import run_inventory
         from .inventory_ssh import SSHAccess, collect_inventory, normalize_roots, parse_ssh_command
         roots = normalize_roots(self.inventory_options["roots"])
+        auto_trust = self.inventory_options.get("auto_trust_host") is True
         archive = InventoryArchive(self.store.root)
 
         def collect(instance, command, password, *, require_identity=False):
             host, port, username = parse_ssh_command(command)
             def confirm(endpoint, algorithm, fingerprint):
+                # require_identity is true when the page supplied no SSH address.
+                # Only a connection bound to the selected instance by the console
+                # may pin its first key without an additional confirmation.
+                if auto_trust and not require_identity:
+                    self.log.emit(f"{instance.uuid} · 已核对控制台连接地址，自动确认首次 SSH 主机指纹")
+                    return True
                 return bool(self._ask_inventory("host_key", instance, endpoint=endpoint,
                                                 algorithm=algorithm, fingerprint=fingerprint))
             access = SSHAccess(host, port, username, password, self.store.root / "inventory_known_hosts",
@@ -230,10 +247,11 @@ class BrowserWorker(QThread):
         def manual(instance, command):
             return self._ask_inventory("credentials", instance, command=command or "")
 
-        result = run_inventory(console, self.store, self.inventory_options["ids"], collect, save,
-                               self.cancel, self.log.emit, manual_access=manual)
-        self.log.emit(f"内容核查{'已停止' if result['cancelled'] else '结束'}，已保存 {result['saved']} 份清单，"
-                      f"{result['failed']} 台未完成。")
+        def finished(result):
+            self.inventory_finished.emit({**result, "roots": roots})
+
+        run_inventory(console, self.store, self.inventory_options["ids"], collect, save,
+                      self.cancel, self.log.emit, manual_access=manual, finished=finished)
 
     def _refresh_saved_login(self, context):
         try:

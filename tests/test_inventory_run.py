@@ -74,7 +74,8 @@ def run(console, store, *, ids=(FIRST, SECOND), collect=None, manual=None, cance
 def test_inventory_same_name_different_hosts_keeps_running_job_and_restores_owned_instance(tmp_path):
     console, store = Console(), Store(tmp_path)
     summary, reports = run(console, store, ids=[FIRST, SECOND, FIRST])
-    assert summary == {"saved": 2, "failed": 0, "cancelled": False}
+    assert (summary["saved"], summary["partial"], summary["failed"], summary["cancelled"]) == (2, 0, 0, False)
+    assert all(item["state"] == "complete" for item in summary["instances"].values())
     assert [(uuid, region) for uuid, region, data in reports] == [(FIRST, "西北B区 / 824机"), (SECOND, "西北B区 / 825机")]
     assert not any(data["require_identity"] for uuid, region, data in reports)
     assert console.power == [("start", FIRST), ("stop", FIRST)]
@@ -89,8 +90,22 @@ def test_cancel_while_reading_stops_owned_instance_and_skips_remaining_ids(tmp_p
         raise ConsoleError("读取已停止")
 
     summary, reports = run(console, store, collect=collect, cancel=cancel)
-    assert summary == {"saved": 0, "failed": 0, "cancelled": True}
+    assert (summary["saved"], summary["partial"], summary["failed"], summary["cancelled"]) == (0, 0, 0, True)
+    assert all(item["state"] == "not_started" for item in summary["instances"].values())
     assert not reports and not store.pending()
+    assert console.power == [("start", FIRST), ("stop", FIRST)]
+
+
+def test_partial_scan_and_refused_credentials_report_each_instance_and_continue(tmp_path):
+    console = Console()
+    console.access = (COMMAND, "")
+    summary, reports = run(console, Store(tmp_path), manual=lambda row, command: (
+        None if row.uuid == FIRST else (command, "fixture-password")
+    ), collect=lambda *args, **kwargs: {"entries": [], "partial": True, "warnings": ["一个目录不可读"]})
+    assert (summary["saved"], summary["partial"], summary["failed"], summary["cancelled"]) == (1, 1, 1, False)
+    assert summary["instances"][FIRST]["state"] == "failed"
+    assert summary["instances"][SECOND] == {"state": "partial", "reason": "一个目录不可读"}
+    assert [row[0] for row in reports] == [SECOND]
     assert console.power == [("start", FIRST), ("stop", FIRST)]
 
 

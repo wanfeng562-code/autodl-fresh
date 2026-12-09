@@ -59,12 +59,12 @@ class Server(paramiko.ServerInterface):
 
 
 @contextmanager
-def local_server(key, *, hostname="autodl-container-sourceaa-12345678", peer_rejects_key=False):
+def local_server(key, *, hostname="autodl-container-sourceaa-12345678", peer_rejects_key=False, accept_timeout=4):
     calls = []
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
-        listener.settimeout(4)
+        listener.settimeout(accept_timeout)
         port = listener.getsockname()[1]
 
         def serve():
@@ -191,22 +191,30 @@ def test_standard_autodl_commands_and_root_normalization():
             inventory.normalize_roots(invalid)
 
 
-def test_entry_cap_is_streamed_and_cancel_stops_directory_enumeration(monkeypatch):
+def test_full_scan_exceeds_former_count_depth_and_time_limits(monkeypatch):
+    from itertools import count
+
     class ManyFiles:
         def normalize(self, path):
             return path
 
         def listdir_iter(self, path, read_aheads):
             assert read_aheads == 1
-            for i in range(99):
-                if i >= 5:
-                    pytest.fail("collector consumed an entire huge directory")
-                yield attrs(str(i), stat.S_IFREG)
+            depth = path.count("/") - 1
+            if depth == 0:
+                for index in range(20_100):
+                    yield attrs(str(index), stat.S_IFREG)
+            if depth < 14:
+                yield attrs("nested", stat.S_IFDIR)
+            else:
+                yield attrs(".hidden", stat.S_IFREG)
 
-    monkeypatch.setattr(inventory, "MAX_ENTRIES", 4)
+    clock = count()
+    monkeypatch.setattr(inventory.time, "monotonic", lambda: next(clock))
     cancel = threading.Event()
-    report = inventory._scan(ManyFiles(), ["/work"], cancel, None)
-    assert len(report["entries"]) == 4 and report["partial"]
-    assert "4 项" in report["warnings"][0]
+    report = inventory._scan(ManyFiles(), ["/work"], cancel, lambda message: None)
+    assert len(report["entries"]) == 20_115 and not report["partial"]
+    assert report["entries"][-1]["path"] == "/work" + "/nested" * 14 + "/.hidden"
+    assert next(clock) > 120
     with pytest.raises(Cancelled):
         inventory._scan(ManyFiles(), ["/work"], cancel, lambda message: cancel.set())

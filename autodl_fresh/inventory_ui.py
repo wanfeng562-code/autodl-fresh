@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from itertools import islice
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
 from .inventory_archive import InventoryArchive
 from .models import SHANGHAI
 
+PAGE_SIZE = 300
 
 def _label(value, style="muted"):
     label = QLabel(value)
@@ -70,47 +72,48 @@ def _size(value):
 
 
 class _SearchSignals(QObject):
-    done = Signal(int, object, str)
+    done = Signal(int, object, str, bool)
 
 
 class _ReadReports(QRunnable):
     """Load report bodies off the UI thread, after the user opens or searches them."""
 
-    def __init__(self, archive, generation, query, summaries):
+    def __init__(self, archive, generation, query, summaries, page):
         super().__init__()
         self.archive = archive
         self.generation = generation
         self.query = query
         self.summaries = summaries
+        self.page = page
         self.signals = _SearchSignals()
 
     def run(self):
-        limit = 300
+        offset = self.page * PAGE_SIZE
         try:
             if self.query:
-                rows, truncated = self.archive.search(self.query, self.summaries, limit=limit)
-                detail = (f"匹配超过 {limit} 项，显示前 {limit} 项，可缩小关键词。"
-                          if truncated else f"在 {len(self.summaries)} 台实例的最新清单中找到 {len(rows)} 项。")
+                rows, more = self.archive.search(self.query, self.summaries, limit=PAGE_SIZE, offset=offset)
+                detail = f"匹配结果第 {offset + 1}–{offset + len(rows)} 项" if rows else "没有匹配的文件或目录。"
             else:
                 summary = self.summaries[0]
-                report = self.archive.read(summary)
-                entries = report["entries"]
+                entries = self.archive.iter_entries(summary, offset=offset)
                 rows = [dict(item, instance_id=summary["instance_id"], name=summary["name"], region=summary["region"])
-                        for item in entries[:limit]]
-                detail = f"{summary['region']} · {summary['instance_id']} · {len(entries)} 项"
-                if len(entries) > limit:
-                    detail += f"，当前预览前 {limit} 项，可搜索或打开完整报告"
+                        for item in islice(entries, PAGE_SIZE)]
+                total = summary["entry_count"]
+                more = offset + len(rows) < total
+                detail = f"{summary['region']} · {summary['instance_id']} · 共 {total} 项"
                 if summary["partial"]:
                     detail += " · 部分完成"
-                clues = report.get("clues", {})
+                clues = summary.get("clue_counts", {})
                 if clues:
-                    detail += "\n" + "  ·  ".join(f"{title} {group['count']} 项" for title, group in clues.items())
-                warnings = report.get("warnings", [])
-                if warnings:
-                    detail += f" · {str(warnings[0])[:140]}"
-            self.signals.done.emit(self.generation, rows, detail)
+                    detail += "\n" + "  ·  ".join(f"{title} {count} 项" for title, count in clues.items())
+                warning = summary.get("warning_preview")
+                if summary["partial"] and "line_index" not in summary:
+                    warning = next(iter(self.archive.read(summary).get("warnings", [])), None)
+                if warning:
+                    detail += f" · {str(warning)[:140]}"
+            self.signals.done.emit(self.generation, rows, detail, more)
         except Exception as exc:
-            self.signals.done.emit(self.generation, [], f"读取本地清单失败：{exc}")
+            self.signals.done.emit(self.generation, [], f"读取本地清单失败：{exc}", False)
 
 
 class InventoryPanel(QWidget):
@@ -127,6 +130,8 @@ class InventoryPanel(QWidget):
         self._generation = 0
         self._active_read = None
         self._queued_read = None
+        self._page = 0
+        self._batch = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -153,6 +158,9 @@ class InventoryPanel(QWidget):
         self.clear_selection = QPushButton("清除选择")
         self.clear_selection.clicked.connect(lambda: self._select(False))
         actions.addWidget(self.clear_selection)
+        self.retry_selection = QPushButton("选择未完成")
+        self.retry_selection.clicked.connect(self._select_incomplete)
+        actions.addWidget(self.retry_selection)
         self.read_button = QPushButton("读取实例")
         self.read_button.clicked.connect(self.read_requested.emit)
         actions.addWidget(self.read_button)
@@ -167,10 +175,15 @@ class InventoryPanel(QWidget):
         self.roots.setAccessibleName("核查目录")
         self.roots.setMaximumHeight(75)
         self.roots.setPlaceholderText("/root/autodl-tmp\n/root/项目目录")
+        self.roots.textChanged.connect(self._update_actions)
         layout.addWidget(self.roots)
         self.consent = QCheckBox("允许逐台无卡启动已关机实例并按平台规则计费，核查后关机")
         self.consent.toggled.connect(self._update_actions)
         layout.addWidget(self.consent)
+        self.auto_trust_host = QCheckBox("自动确认控制台所选实例首次连接的 SSH 主机指纹")
+        self.auto_trust_host.setChecked(True)
+        self.auto_trust_host.setToolTip("在 AutoDL 控制台确认实例与 SSH 地址的对应关系后保存首次指纹。")
+        layout.addWidget(self.auto_trust_host)
         bottom = QHBoxLayout()
         self.start_button = QPushButton("开始核查")
         self.start_button.setObjectName("primary")
@@ -180,10 +193,20 @@ class InventoryPanel(QWidget):
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self._stop)
         bottom.addWidget(self.stop_button)
+        self.details_button = QPushButton("查看未完成详情")
+        self.details_button.setCheckable(True)
+        self.details_button.hide()
+        bottom.addWidget(self.details_button)
         bottom.addStretch()
         layout.addLayout(bottom)
         self.status = _label("已在运行的实例核查后保持运行。")
         layout.addWidget(self.status)
+        self.batch_details = QPlainTextEdit()
+        self.batch_details.setReadOnly(True)
+        self.batch_details.setMaximumHeight(116)
+        self.batch_details.hide()
+        self.details_button.toggled.connect(self.batch_details.setVisible)
+        layout.addWidget(self.batch_details)
         return page
 
     def _reports_tab(self):
@@ -228,6 +251,19 @@ class InventoryPanel(QWidget):
         self.files.verticalHeader().setDefaultSectionSize(56)
         self.files.currentCellChanged.connect(self._select_file_owner)
         layout.addWidget(self.files, 3)
+        pages = QHBoxLayout()
+        pages.addStretch()
+        self.previous_page = QPushButton("上一页")
+        self.previous_page.clicked.connect(lambda: self._search(self._page - 1))
+        self.previous_page.setEnabled(False)
+        pages.addWidget(self.previous_page)
+        self.page_label = _label("第 1 页")
+        pages.addWidget(self.page_label)
+        self.next_page = QPushButton("下一页")
+        self.next_page.clicked.connect(lambda: self._search(self._page + 1))
+        self.next_page.setEnabled(False)
+        pages.addWidget(self.next_page)
+        layout.addLayout(pages)
         return page
 
     def set_instances(self, instances):
@@ -265,20 +301,43 @@ class InventoryPanel(QWidget):
                 if eligible and self.instances.item(row, 0).checkState() == Qt.CheckState.Checked]
 
     def _select(self, checked):
+        self._set_selection({row[0] for row in self._sources if row[4]} if checked else set())
+
+    def _set_selection(self, ids):
         self.instances.blockSignals(True)
         try:
             for row, source in enumerate(self._sources):
                 if source[4]:
-                    self.instances.item(row, 0).setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+                    selected = source[0] in ids
+                    self.instances.item(row, 0).setCheckState(Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
         finally:
             self.instances.blockSignals(False)
         self._update_actions()
+
+    def _incomplete_ids(self):
+        if not self._sources:
+            return set()
+        from .inventory_ssh import normalize_roots
+        try:
+            roots = set(normalize_roots(self.roots.toPlainText().splitlines()))
+        except ValueError:
+            return set()
+        if self._batch is not None and roots == set(self._batch["roots"]):
+            return {uuid for uuid, result in self._batch["instances"].items() if result["state"] != "complete"}
+        complete = {report["instance_id"] for report in self.summaries
+                    if not report["partial"] and roots == set(report["roots"])}
+        return {source[0] for source in self._sources if source[4] and source[0] not in complete}
+
+    def _select_incomplete(self):
+        self._set_selection(self._incomplete_ids())
 
     def _update_actions(self):
         ids = self._selected_ids()
         self.selection_label.setText(f"已选 {len(ids)} 台")
         self.clear_selection.setEnabled(not self._busy and bool(ids))
         self.select_all.setEnabled(not self._busy and any(source[4] for source in self._sources))
+        incomplete = self._incomplete_ids()
+        self.retry_selection.setEnabled(not self._busy and any(row[4] and row[0] in incomplete for row in self._sources))
         self.start_button.setEnabled(not self._busy and bool(ids) and self.consent.isChecked())
 
     def _start(self):
@@ -290,11 +349,12 @@ class InventoryPanel(QWidget):
         except ValueError as exc:
             self.show_progress(str(exc))
             return
-        self.start_requested.emit({"ids": self._selected_ids(), "roots": roots})
+        self.start_requested.emit({"ids": self._selected_ids(), "roots": roots,
+                                   "auto_trust_host": self.auto_trust_host.isChecked()})
 
     def set_busy(self, busy, mode="inventory"):
         self._busy = busy
-        for control in (self.read_button, self.instances, self.roots, self.consent):
+        for control in (self.read_button, self.instances, self.roots, self.consent, self.auto_trust_host):
             control.setEnabled(not busy)
         self.stop_button.setEnabled(busy and mode == "inventory")
         if busy and mode == "inventory":
@@ -307,6 +367,25 @@ class InventoryPanel(QWidget):
 
     def show_progress(self, message):
         self.status.setText(message)
+
+    def show_batch_result(self, result):
+        self._batch = result
+        states = {"partial": "部分完成", "failed": "失败", "not_started": "未完成"}
+        details = [f"{uuid} · {states[item['state']]} · {item['reason']}"
+                   for uuid, item in result["instances"].items() if item["state"] != "complete"]
+        skipped = sum(item["state"] == "not_started" for item in result["instances"].values())
+        complete = result["saved"] - result["partial"]
+        outcome = "已暂停" if result["blocked"] else "已停止" if result["cancelled"] else "结束"
+        message = (f"内容核查{outcome}，已保存 {result['saved']} 份清单"
+                   f"（完整 {complete}、部分 {result['partial']}），失败 {result['failed']} 台，未执行完 {skipped} 台。")
+        if result["blocked"]:
+            details.insert(0, result["blocked"])
+        self.details_button.setChecked(False)
+        self.details_button.setVisible(bool(details))
+        self.batch_details.setPlainText("\n".join(details))
+        self.show_progress(message)
+        self._update_actions()
+        return message
 
     def _selected_report(self):
         row = self.catalog.currentRow()
@@ -341,6 +420,7 @@ class InventoryPanel(QWidget):
         self.open_index.setEnabled(bool(summaries))
         self.search_button.setEnabled(bool(summaries))
         self.query.setEnabled(bool(summaries))
+        self._update_actions()
         self._search()
 
     def _open_report(self, index):
@@ -392,18 +472,25 @@ class InventoryPanel(QWidget):
             self._search()
 
     def _query_changed(self, text):
+        self.previous_page.setEnabled(False)
+        self.next_page.setEnabled(False)
         if not text:
             self._search()
 
-    def _search(self):
+    def _search(self, page=0):
+        page = max(0, int(page))
         self._generation += 1
         self._queued_read = None
+        self.previous_page.setEnabled(False)
+        self.next_page.setEnabled(False)
         if not self.summaries:
             self.files.setRowCount(0)
             self.lookup_detail.setText("尚无已保存的清单。")
             return
         if self.tabs.currentIndex() != 1:
             return
+        self._page = page
+        self.page_label.setText(f"第 {page + 1} 页")
         query = self.query.text().strip()
         summary = self._selected_report()
         summaries = list(self.summaries) if query else [summary] if summary else []
@@ -412,7 +499,7 @@ class InventoryPanel(QWidget):
             self.lookup_detail.setText("请选择一份清单。")
             return
         self.lookup_detail.setText("正在搜索所有清单…" if query else "正在读取所选实例的清单…")
-        self._queued_read = (self._generation, query, summaries)
+        self._queued_read = (self._generation, query, summaries, page)
         self._start_read()
 
     def _start_read(self):
@@ -423,11 +510,13 @@ class InventoryPanel(QWidget):
             task.signals.done.connect(self._read_finished)
             QThreadPool.globalInstance().start(task)
 
-    @Slot(int, object, str)
-    def _read_finished(self, generation, rows, message):
+    @Slot(int, object, str, bool)
+    def _read_finished(self, generation, rows, message, more):
         self._active_read = None
         if generation == self._generation:
             self.lookup_detail.setText(message)
+            self.previous_page.setEnabled(self._page > 0)
+            self.next_page.setEnabled(more)
             self.files.setUpdatesEnabled(False)
             try:
                 self.files.setRowCount(len(rows))

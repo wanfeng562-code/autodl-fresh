@@ -42,7 +42,9 @@ def _collect_one(console, uuid, owned, collect, save, manual_access, cancel, log
             raise ConsoleError("控制台没有提供完整 SSH 登录信息。")
         supplied = manual_access(current, command)
         if not supplied:
-            raise Cancelled("已取消输入 SSH 登录信息")
+            if cancel.is_set():
+                raise Cancelled("已停止核查")
+            raise ConsoleError("已取消为本台实例输入 SSH 登录信息。")
         command, password = supplied
         supplied_endpoint = parse_ssh_command(command)
         if endpoint is not None and supplied_endpoint != endpoint:
@@ -64,12 +66,30 @@ def _collect_one(console, uuid, owned, collect, save, manual_access, cancel, log
             if monotonic() >= deadline:
                 raise
     save(current, result)
+    return result
 
 
-def run_inventory(console, store, instance_ids, collect, save, cancel, log, *, manual_access=None):
+def run_inventory(console, store, instance_ids, collect, save, cancel, log, *, manual_access=None, finished=None):
     ids = list(dict.fromkeys(instance_ids))
     if not ids or any(not isinstance(uuid, str) or not AutoDLConsole.ID_RE.fullmatch(uuid) for uuid in ids):
         raise ValueError("请选择带有效实例 ID 的核查目标。")
+    summary = {"saved": 0, "partial": 0, "failed": 0, "cancelled": False, "blocked": "",
+               "instances": {uuid: {"state": "not_started", "reason": "尚未核查"} for uuid in ids}}
+    try:
+        _run_inventory(console, store, ids, collect, save, cancel, log, manual_access, summary)
+    except Cancelled:
+        summary["cancelled"] = True
+    except Exception as exc:
+        summary["blocked"] = str(exc)
+        raise
+    finally:
+        summary["cancelled"] |= cancel.is_set()
+        if finished is not None:
+            finished(summary)
+    return summary
+
+
+def _run_inventory(console, store, ids, collect, save, cancel, log, manual_access, summary):
     if store.read("rental-task.json", {}).get("phase") in PENDING_PHASES:
         raise ConsoleError("请先核对上次候租创建结果，再开始内容核查。")
     power = RefreshEngine(console, store, console.settings, log=log, cancel=cancel)
@@ -80,11 +100,7 @@ def run_inventory(console, store, instance_ids, collect, save, cancel, log, *, m
         log(f"{pending['uuid']} · 正在恢复上次核查的关机核验")
         _inventory_cleanup(power, store, pending["uuid"])
 
-    summary = {"saved": 0, "failed": 0, "cancelled": False}
-    try:
-        snapshot = console.scan(cancel)
-    except Cancelled:
-        return {**summary, "cancelled": True}
+    snapshot = console.scan(cancel)
     busy = {row.uuid for row in snapshot if row.no_gpu and row.status != "已关机"}
     for index, uuid in enumerate(ids, 1):
         if cancel.is_set():
@@ -114,21 +130,29 @@ def run_inventory(console, store, instance_ids, collect, save, cancel, log, *, m
                 raise ConsoleError("当前正在开关机或状态未知，请稍后重试。")
             if cancel.is_set():
                 raise Cancelled("已停止核查")
-            _collect_one(console, uuid, owned, collect, save, manual_access, cancel, log)
+            result = _collect_one(console, uuid, owned, collect, save, manual_access, cancel, log)
             summary["saved"] += 1
-            log(f"{uuid} · 已保存内容清单")
+            if result.get("partial"):
+                summary["partial"] += 1
+                warning = next(iter(result.get("warnings", [])), "部分目录未读取")
+                summary["instances"][uuid] = {"state": "partial", "reason": warning}
+                log(f"{uuid} · 已保存部分清单 · {warning}")
+            else:
+                summary["instances"][uuid] = {"state": "complete", "reason": ""}
+                log(f"{uuid} · 已保存完整内容清单")
         except Cancelled:
             summary["cancelled"] = True
+            summary["instances"][uuid] = {"state": "not_started", "reason": "本台核查已停止"}
             break
         except SessionExpired:
             raise
         except Exception as exc:
             if cancel.is_set():
                 summary["cancelled"] = True
+                summary["instances"][uuid] = {"state": "not_started", "reason": "本台核查已停止"}
                 break
             summary["failed"] += 1
+            summary["instances"][uuid] = {"state": "failed", "reason": str(exc)}
             log(f"{uuid} · 核查失败 · {exc}")
         finally:
             _inventory_cleanup(power, store, uuid)
-    summary["cancelled"] |= cancel.is_set()
-    return summary

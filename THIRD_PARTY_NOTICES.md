@@ -20,7 +20,7 @@ Full license texts, including the GPLv3 text incorporated by LGPLv3 and embedded
 third-party attributions, are included under `licenses/third-party`.
 
 The [v1.0.0 release](https://github.com/wanfeng562-code/autodl-fresh/releases/tag/v1.0.0)
-offers [AutoDLFresh-1.0.0-third-party-sources.zip](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.0/AutoDLFresh-1.0.0-third-party-sources.zip), containing the complete,
+offers [AutoDLFresh-1.0.2-third-party-sources.zip](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.2/AutoDLFresh-1.0.2-third-party-sources.zip), containing the complete,
 unmodified source archives for the Qt components shipped by this application:
 
 - [Qt Base 6.10.2](https://download.qt.io/official_releases/qt/6.10/6.10.2/submodules/qtbase-everywhere-src-6.10.2.tar.xz)

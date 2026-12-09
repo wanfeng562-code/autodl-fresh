@@ -22,9 +22,6 @@ import paramiko
 from .browser import AutoDLConsole, Cancelled
 
 
-MAX_ENTRIES = 20_000
-MAX_DEPTH = 8
-MAX_SECONDS = 120
 IO_TIMEOUT = 10
 _KEY_LOCK = threading.Lock()
 _DOMAIN = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
@@ -194,77 +191,59 @@ def _entry(path, attrs):
 
 def _scan(sftp, roots, cancel, progress):
     """Breadth first, so each chosen root gets a turn before scanning subtrees."""
-    pending = deque((root, 0) for root in roots)
+    pending = deque(roots)
     visited = set()
     entries = {}
     warnings = []
-    deadline = time.monotonic() + MAX_SECONDS
     last_update = 0.0
-    truncated_depth = False
 
-    def warn(message):
-        if len(warnings) < 48:
-            warnings.append(message)
-        elif len(warnings) == 48:
-            warnings.append("另有目录无法完整读取，详细提示已达记录上限。")
+    def report_progress(directory):
+        nonlocal last_update
+        if progress and time.monotonic() - last_update > 0.4:
+            progress(f"正在核查 {directory} · 已记录 {len(entries)} 项")
+            last_update = time.monotonic()
 
-    try:
-        while pending:
-            _check_cancel(cancel)
-            if time.monotonic() >= deadline:
-                break
-            directory, depth = pending.popleft()
-            if directory in visited:
+    while pending:
+        _check_cancel(cancel)
+        directory = pending.popleft()
+        if directory in visited:
+            continue
+        visited.add(directory)
+        report_progress(directory)
+        _check_cancel(cancel)
+        try:
+            if sftp.normalize(directory) != directory:
+                warnings.append(f"{directory} 指向符号链接，已跳过目录内容。")
                 continue
-            visited.add(directory)
-            if progress and time.monotonic() - last_update > 0.4:
-                progress(f"正在核查 {directory} · 已记录 {len(entries)} 项")
-                last_update = time.monotonic()
-            try:
-                if sftp.normalize(directory) != directory:
-                    warn(f"{directory} 指向符号链接，已跳过目录内容。")
+            for attrs in sftp.listdir_iter(directory, read_aheads=1):
+                _check_cancel(cancel)
+                name = attrs.filename
+                if name in (".", ".."):
                     continue
-                for attrs in sftp.listdir_iter(directory, read_aheads=1):
-                    _check_cancel(cancel)
-                    if time.monotonic() >= deadline:
-                        break
-                    name = attrs.filename
-                    if not name or name in {".", ".."} or "/" in name or "\x00" in name:
-                        warn(f"{directory} 包含无法识别的目录项，已跳过该项。")
-                        continue
-                    path = posixpath.join(directory, name)
-                    if path in entries:
-                        continue
-                    if len(entries) >= MAX_ENTRIES:
-                        warn(f"已达到 {MAX_ENTRIES} 项记录上限。")
-                        pending.clear()
-                        break
-                    record = _entry(path, attrs)
-                    entries[path] = record
-                    if record["type"] == "directory" and path not in visited:
-                        if depth + 1 < MAX_DEPTH:
-                            pending.append((path, depth + 1))
-                        else:
-                            truncated_depth = True
-                if time.monotonic() >= deadline:
-                    break
-            except (FileNotFoundError, NotADirectoryError):
-                warn(f"{directory} 不存在、已移动或并非目录。")
-            except PermissionError:
-                warn(f"{directory} 无读取权限。")
-            except (TimeoutError, ConnectionError):
-                warn(f"读取 {directory} 时连接中断或超时。")
-                break
-            except OSError:
-                warn(f"{directory} 读取失败。")
-    except (EOFError, paramiko.SSHException, paramiko.SFTPError, UnicodeError):
-        warn("SFTP 会话中断或目录编码无法识别，已保留此前读取的条目。")
+                if not isinstance(name, str) or not name or "/" in name or "\x00" in name:
+                    warnings.append(f"{directory} 包含无法识别的目录项，已跳过该项。")
+                    continue
+                path = posixpath.join(directory, name)
+                if path in entries:
+                    continue
+                record = _entry(path, attrs)
+                entries[path] = record
+                if record["type"] == "directory" and path not in visited:
+                    pending.append(path)
+                report_progress(directory)
+        except (FileNotFoundError, NotADirectoryError):
+            warnings.append(f"{directory} 不存在、已移动或并非目录。")
+        except PermissionError:
+            warnings.append(f"{directory} 无读取权限。")
+        except UnicodeError:
+            warnings.append(f"{directory} 的目录项编码无法读取。")
+        except (TimeoutError, ConnectionError, EOFError, paramiko.SSHException, paramiko.SFTPError):
+            warnings.append(f"读取 {directory} 时 SFTP 连接中断或超时，另有 {len(pending)} 个待遍历目录。")
+            break
+        except OSError:
+            warnings.append(f"{directory} 读取失败。")
     _check_cancel(cancel)
-    if time.monotonic() >= deadline:
-        warn(f"已达到本次 {MAX_SECONDS} 秒的目录扫描时限。")
-    if truncated_depth:
-        warn(f"嵌套目录达到 {MAX_DEPTH} 层，已记录目录名称并跳过更深内容。")
-    return {"roots": roots, "entries": sorted(entries.values(), key=lambda item: item["path"]),
+    return {"roots": roots, "entries": list(entries.values()),
             "partial": bool(warnings), "warnings": warnings}
 
 

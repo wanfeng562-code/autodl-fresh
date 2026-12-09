@@ -855,6 +855,7 @@ class MainWindow(QMainWindow):
         self.worker.inventory_options = inventory_options
         self.worker.inventory_question.connect(self._inventory_question)
         self.worker.inventory_saved.connect(lambda _: self.inventory_panel.reload_reports())
+        self.worker.inventory_finished.connect(self._inventory_finished)
         self.worker.rental_catalog.connect(self.rental_panel.catalog_ready)
         self.worker.rental_updated.connect(self._rental_updated)
         self.worker.new_rental_updated.connect(self._new_rental_updated)
@@ -934,7 +935,7 @@ class MainWindow(QMainWindow):
         if is_key:
             dialog.setWindowTitle("首次连接此 SSH 主机")
             detail = (f"{identity}\n\n{question['endpoint']}\n{question['algorithm']}　{question['fingerprint']}\n\n"
-                      "请核对主机指纹。信任后将保存到应用数据目录，供下次连接使用。")
+                      "请在约 2 分钟内核对指纹。信任后将保存，供下次连接使用。")
         else:
             dialog.setWindowTitle("补充此实例的 SSH 登录信息")
             detail = f"{identity}\n\n请从该实例的 AutoDL 控制台行复制 SSH 指令和密码。密码仅用于本次连接。"
@@ -970,10 +971,20 @@ class MainWindow(QMainWindow):
         dialog.finished.connect(finished)
         timer = QTimer(dialog)
         timer.setSingleShot(True)
-        timer.timeout.connect(dialog.reject)
+        def timed_out():
+            question["timed_out"] = True
+            dialog.reject()
+        timer.timeout.connect(timed_out)
         timer.start(115000)
         dialog.resize(520, dialog.sizeHint().height())
+        self.tray.showMessage("内容核查需要确认", f"{identity} · {dialog.windowTitle()}")
+        self._show()
         dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _inventory_finished(self, result):
+        self._log(self.inventory_panel.show_batch_result(result))
 
     def _scan_progress(self, page, count, total):
         if total is None or total < count:
