@@ -1,15 +1,21 @@
 from dataclasses import replace
+from email.message import Message
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import socket
 import ssl
+import sys
 import threading
 from urllib.error import URLError
+from urllib.response import addinfourl
 import zipfile
 
 import pytest
+from PySide6.QtNetwork import QNetworkProxy
 
+from autodl_fresh import updater
 from autodl_fresh.updater import (
     GitHubHTTP, LATEST_API, LATEST_PAGE, RELEASES_URL, REPOSITORY, UpdateCancelled,
     UpdateError, UpdateNetworkError, check_latest, download_release, version_tuple,
@@ -186,6 +192,79 @@ def test_tls_redirects_and_rate_limits_do_not_weaken_download_rules():
     http.opener = Limited()
     with pytest.raises(UpdateError, match="请求受到限制"):
         http.open(LATEST_API)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows system proxy")
+def test_windows_system_proxy_is_selected_again_for_release_redirect(monkeypatch):
+    asset_url = "https://release-assets.githubusercontent.com/package.zip?sig=fixture"
+    queries = []
+    requests = []
+
+    def resolve(query):
+        queries.append(query.url().toString())
+        proxy = "127.0.0.1" if query.peerHostName() == "api.github.com" else "::1"
+        return [QNetworkProxy(QNetworkProxy.ProxyType.HttpProxy, proxy, 8123)]
+
+    def https_open(handler, request):
+        assert handler._context.verify_mode == ssl.CERT_REQUIRED and handler._context.check_hostname
+        requests.append((request.full_url, request.host, request._tunnel_host))
+        headers = Message()
+        is_redirect = request.full_url == LATEST_API
+        if is_redirect:
+            headers["Location"] = asset_url
+        result = addinfourl(io.BytesIO(b"ok"), headers, request.full_url, 302 if is_redirect else 200)
+        result.msg = "Found" if is_redirect else "OK"
+        return result
+
+    monkeypatch.setattr(updater.QNetworkProxyFactory, "systemProxyForQuery", resolve)
+    monkeypatch.setattr(updater, "getproxies_environment", lambda: {"https": "http://old-proxy.invalid:8123"})
+    monkeypatch.setattr(updater.HTTPSHandler, "https_open", https_open)
+    with GitHubHTTP().open(LATEST_API) as result:
+        assert result.read() == b"ok"
+    assert queries == [LATEST_API, asset_url.partition("?")[0]]
+    assert requests == [(LATEST_API, "127.0.0.1:8123", "api.github.com"),
+                        (asset_url, "[::1]:8123", "release-assets.githubusercontent.com")]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows system proxy")
+def test_windows_update_connects_via_resolved_system_proxy(monkeypatch):
+    connects = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            connects.append(self.path)
+            self.send_error(407)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Proxy) as server:
+        proxy = QNetworkProxy(QNetworkProxy.ProxyType.HttpProxy, "127.0.0.1", server.server_port)
+        monkeypatch.setattr(updater.QNetworkProxyFactory, "systemProxyForQuery", lambda query: [proxy])
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with pytest.raises(UpdateNetworkError, match="代理隧道连接失败"):
+                GitHubHTTP().open(LATEST_API)
+            assert connects == ["api.github.com:443"]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_environment_proxy_fallback_and_no_proxy_authorization_on_redirect(monkeypatch):
+    from urllib.request import Request
+
+    direct = QNetworkProxy(QNetworkProxy.ProxyType.NoProxy)
+    monkeypatch.setattr(updater.QNetworkProxyFactory, "systemProxyForQuery", lambda query: [direct])
+    monkeypatch.setattr(updater, "getproxies_environment", lambda: {"https": "http://user:pass@127.0.0.1:8123"})
+    monkeypatch.setattr("urllib.request.proxy_bypass", lambda host: False)
+    request = Request(LATEST_API)
+    updater._WindowsGitHubProxy().https_open(request)
+    assert request.host == "127.0.0.1:8123"
+    assert request.has_header("Proxy-authorization")
+    redirected = updater._GitHubRedirects().redirect_request(request, None, 302, "Found", {}, LATEST_PAGE)
+    assert not redirected.has_header("Proxy-authorization")
 
 
 @pytest.mark.parametrize("content_length", [True, False])

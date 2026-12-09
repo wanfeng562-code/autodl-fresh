@@ -2,13 +2,13 @@
 
 AutoDL 普通容器实例的中文桌面助手，支持实例保活、同地区 GPU 候租和服务器内容核查。
 
-**当前正式版 1.0.2** · Windows 10 / 11 x64 · **仅限非商业使用**
+**当前正式版 1.0.3** · Windows 10 / 11 x64 · **仅限非商业使用**
 
 提供 Windows 安装版和便携版。安装版支持开始菜单和系统卸载，两种版本都支持一键安装更新。
 
-[下载 Windows 安装包](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.2/AutoDLFresh-1.0.2-windows-x64-setup.exe)
-| [下载便携 ZIP](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.2/AutoDLFresh-1.0.2-windows-x64.zip)
-| [发布说明](https://github.com/wanfeng562-code/autodl-fresh/releases/tag/v1.0.2)
+[下载 Windows 安装包](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.3/AutoDLFresh-1.0.3-windows-x64-setup.exe)
+| [下载便携 ZIP](https://github.com/wanfeng562-code/autodl-fresh/releases/download/v1.0.3/AutoDLFresh-1.0.3-windows-x64.zip)
+| [发布说明](https://github.com/wanfeng562-code/autodl-fresh/releases/tag/v1.0.3)
 | [许可协议](LICENSE)
 | [更新日志](CHANGELOG.md)
 
@@ -134,6 +134,8 @@ AutoDL 普通容器实例的中文桌面助手，支持实例保活、同地区 
 ## 检查和安装更新
 
 侧栏、托盘菜单或「偏好设置 → 软件更新」都可进入检查更新。
+
+Windows 更新器会查询系统 HTTP 代理和自动代理脚本（PAC）。如果 VPN 提供系统代理，在 VPN 客户端启用后，版本查询和下载会按各自的目标地址选择代理。
 默认启动后在后台检查一次，可取消勾选「启动时自动检查更新」并保存。
 只检查项目的公开正式 Release，不需要 GitHub 登录，不读取或上传 AutoDL 登录态。
 从 0.7.13 起，版本接口限流或连接失败时会自动改查同一仓库的正式发布页。有新版时会读取该版本的 SHA-256 校验文件。两个入口均连接失败时，偏好设置中可查看各自的错误，也可手动取消检查。

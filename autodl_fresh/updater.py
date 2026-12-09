@@ -11,14 +11,18 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import (
+    HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener, getproxies_environment,
+)
 import zipfile
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, QUrl, Signal
+from PySide6.QtNetwork import QNetworkProxy, QNetworkProxyFactory, QNetworkProxyQuery
 
 from . import __version__
 from .update_install import VerifiedUpdate
@@ -65,7 +69,39 @@ def _trusted_url(url: str):
 class _GitHubRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _trusted_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirect = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirect is not None:
+            redirect.remove_header("Proxy-authorization")
+        return redirect
+
+
+class _WindowsGitHubProxy(ProxyHandler):
+    def __init__(self):
+        super().__init__({})
+
+    def https_open(self, request):
+        # Resolve each destination, including redirects to release asset hosts.
+        # Do not pass signed download query parameters to a PAC script.
+        address = urlsplit(request.full_url)._replace(query="", fragment="").geturl()
+        query = QNetworkProxyQuery(QUrl(address))
+        proxies = QNetworkProxyFactory.systemProxyForQuery(query)
+        direct_allowed = not proxies
+        for proxy in proxies:
+            if proxy.type() == QNetworkProxy.ProxyType.HttpProxy and proxy.hostName() and proxy.port():
+                endpoint = QUrl()
+                endpoint.setHost(proxy.hostName())
+                endpoint.setPort(proxy.port())
+                request.set_proxy(endpoint.authority(), "http")
+                return None
+            if proxy.type() in (QNetworkProxy.ProxyType.NoProxy, QNetworkProxy.ProxyType.DefaultProxy):
+                direct_allowed = True
+                break
+
+        if proxy_url := getproxies_environment().get("https"):
+            return self.proxy_open(request, proxy_url, "https")
+        if not direct_allowed:
+            raise UpdateNetworkError(f"{request.host} 的 Windows 系统代理未提供 HTTP 代理，请检查 VPN 的 HTTP 或混合代理设置。")
+        return None
 
 
 def _connection_error(url, exc):
@@ -90,7 +126,10 @@ def _connection_error(url, exc):
 
 class GitHubHTTP:
     def __init__(self):
-        self.opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), _GitHubRedirects())
+        handlers = [HTTPSHandler(context=ssl.create_default_context()), _GitHubRedirects()]
+        if sys.platform == "win32":
+            handlers.append(_WindowsGitHubProxy())
+        self.opener = build_opener(*handlers)
 
     def open(self, url):
         _trusted_url(url)
